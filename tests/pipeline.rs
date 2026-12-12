@@ -16,8 +16,8 @@ use wyrtloom_core::logger::CallLogger;
 use wyrtloom_core::pipeline::{Pipeline, PipelineOutcome, MAX_ATTEMPTS};
 use wyrtloom_core::profile::TaskProfile;
 use wyrtloom_core::provider::{
-    ContentBlock, GenerationRequest, GenerationResponse, LlmProvider, ModelDescriptor,
-    ProviderError, Usage,
+    ContentBlock, GenerationRequest, GenerationResponse, LlmProvider, Message, MessageRole,
+    ModelDescriptor, ProviderError, Usage,
 };
 use wyrtloom_core::types::{ActorId, TaskId};
 
@@ -25,18 +25,29 @@ const DONE: &str = r#"{"status":"done","result":"4"}"#;
 const BLOCKED: &str = r#"{"status":"blocked","reason":"cannot comply"}"#;
 
 /// Replies from a script, repeating the last entry once it runs out.
-struct ScriptedProvider(Mutex<VecDeque<&'static str>>);
+/// The reply "ERR" is a provider failure. Records the messages it was sent.
+struct ScriptedProvider {
+    replies: Mutex<VecDeque<&'static str>>,
+    seen: Mutex<Vec<Vec<Message>>>,
+}
 
 impl ScriptedProvider {
     fn new(replies: &[&'static str]) -> Arc<Self> {
-        Arc::new(Self(Mutex::new(replies.iter().copied().collect())))
+        Arc::new(Self {
+            replies: Mutex::new(replies.iter().copied().collect()),
+            seen: Mutex::new(vec![]),
+        })
     }
 }
 
 impl LlmProvider for ScriptedProvider {
-    fn generate(&self, _: GenerationRequest) -> Result<GenerationResponse, ProviderError> {
-        let mut replies = self.0.lock().unwrap();
+    fn generate(&self, req: GenerationRequest) -> Result<GenerationResponse, ProviderError> {
+        self.seen.lock().unwrap().push(req.messages);
+        let mut replies = self.replies.lock().unwrap();
         let text = if replies.len() > 1 { replies.pop_front().unwrap() } else { replies[0] };
+        if text == "ERR" {
+            return Err(ProviderError::Transport("provider down".into()));
+        }
         Ok(GenerationResponse {
             content: vec![ContentBlock::Text(text.into())],
             usage: Usage { input_tokens: 1, output_tokens: 1, cost: None },
@@ -93,6 +104,7 @@ impl KanbanBoard for DoneFails {
 struct Rig {
     board: Arc<dyn KanbanBoard>,
     logger: Arc<SqliteCallLogger>,
+    provider: Arc<ScriptedProvider>,
     pipeline: Pipeline,
 }
 
@@ -102,12 +114,14 @@ fn rig(
     escalation: Arc<dyn HumanEscalation>,
 ) -> Rig {
     let logger = Arc::new(SqliteCallLogger::in_memory().unwrap());
+    let provider = ScriptedProvider::new(replies);
     Rig {
         board: board.clone(),
         logger: logger.clone(),
+        provider: provider.clone(),
         pipeline: Pipeline {
             kanban: board,
-            provider: ScriptedProvider::new(replies),
+            provider,
             logger,
             escalation,
             profile: TaskProfile::default_v01(),
@@ -203,4 +217,61 @@ fn executing_a_running_task_does_not_disturb_the_run_in_progress() {
     assert_eq!(task.state, TaskState::Running, "the other worker's run must survive");
     assert!(task.block_reason.is_none());
     assert!(r.logger.all_logs().unwrap().is_empty(), "no LLM call for a lost claim");
+}
+
+fn transcript(messages: &[Message]) -> Vec<(MessageRole, String)> {
+    messages.iter().skip(1).map(|m| (m.role.clone(), m.content.clone())).collect()
+}
+
+#[test]
+fn free_text_retries_with_the_text_as_guidance() {
+    let r = rig(sqlite(), &[BLOCKED, DONE], Arc::new(ScriptedEscalation::free_text(" use base ten ")));
+    match r.pipeline.run("t", "p") {
+        PipelineOutcome::Done { task_id, .. } => {
+            assert_eq!(r.board.get(task_id).unwrap().state, TaskState::Done)
+        }
+        other => panic!("expected Done after guidance, got {other:?}"),
+    }
+    let seen = r.provider.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(transcript(&seen[0]), vec![(MessageRole::User, "p".into())]);
+    // The model's own words go back as the assistant, never in the human's voice.
+    assert_eq!(
+        transcript(&seen[1]),
+        vec![
+            (MessageRole::User, "p".into()),
+            (MessageRole::Assistant, BLOCKED.into()),
+            (MessageRole::User, "use base ten".into()),
+        ]
+    );
+}
+
+#[test]
+fn guidance_after_a_provider_failure_joins_the_prompt() {
+    // There is no assistant turn to reply to, and some providers reject two
+    // user messages in a row.
+    let r = rig(sqlite(), &["ERR", DONE], Arc::new(ScriptedEscalation::free_text("try now")));
+    assert!(matches!(r.pipeline.run("t", "p"), PipelineOutcome::Done { .. }));
+    let seen = r.provider.seen.lock().unwrap();
+    assert_eq!(transcript(&seen[1]), vec![(MessageRole::User, "p\n\ntry now".into())]);
+}
+
+#[test]
+fn blank_free_text_blocks_without_spending_a_call() {
+    let r = rig(sqlite(), &[BLOCKED, DONE], Arc::new(ScriptedEscalation::free_text("  ")));
+    assert!(matches!(r.pipeline.run("t", "p"), PipelineOutcome::Blocked { .. }));
+    assert_eq!(r.logger.all_logs().unwrap().len(), 1);
+}
+
+#[test]
+fn guided_retries_are_bounded() {
+    let r = rig(sqlite(), &[BLOCKED], Arc::new(ScriptedEscalation::free_text("again")));
+    match r.pipeline.run("t", "p") {
+        PipelineOutcome::Blocked { task_id, reason } => {
+            assert!(reason.contains("cannot comply"), "{reason}");
+            assert_eq!(r.board.get(task_id).unwrap().state, TaskState::Blocked);
+        }
+        other => panic!("expected Blocked, got {other:?}"),
+    }
+    assert_eq!(r.logger.all_logs().unwrap().len(), MAX_ATTEMPTS as usize);
 }

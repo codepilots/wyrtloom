@@ -634,6 +634,8 @@ pub enum EscalationError { Interrupted, Io(String) }
 - Always offer **free-text and stop**, even when `options` is empty. The shape is designed
   so a Phase-2 graphical UI (options→buttons, free-text→field, stop→button) needs no
   interface change.
+- Return `FreeText` only for text a human entered: the pipeline passes it to the agent as a
+  user message and retries. Blank text, or text given once no retries are left, blocks the task.
 
 ---
 

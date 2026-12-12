@@ -19,10 +19,10 @@ use crate::escalation::{ActionOption, Escalation, HumanEscalation, HumanResponse
 use crate::kanban::{BlockReason, BlockedBy, KanbanBoard, NewTask, TaskState};
 use crate::logger::{CallLog, CallLogger, CallOutcome};
 use crate::profile::TaskProfile;
-use crate::provider::{GenerationRequest, LlmProvider, Message};
+use crate::provider::{GenerationRequest, LlmProvider, Message, MessageRole};
 use crate::types::{ActorId, TaskId, Timestamp};
 
-/// Most LLM attempts one run may make, however often the human answers "retry".
+/// Most LLM attempts one run may make, however often the human asks for a retry.
 pub const MAX_ATTEMPTS: u32 = 3;
 
 pub struct Pipeline {
@@ -77,6 +77,35 @@ fn parse_llm_output(text: &str) -> Result<(bool, String), String> {
         search = &search[offset + 1..];
     }
     Err("no valid JSON object found in response".into())
+}
+
+/// A failed attempt: why, and what the model said (`None` if the call failed).
+struct Blocked {
+    reason: String,
+    reply: Option<String>,
+}
+
+/// What the human decided about a blocked attempt.
+enum Decision {
+    Finished(PipelineOutcome),
+    Retry { guidance: Option<String> },
+}
+
+/// Extend the conversation with the model's blocked reply and the human's answer
+/// to it. The reply stays in the assistant role so that model output is never
+/// presented as human instruction. With no reply to answer, the guidance joins
+/// the last user message, since some providers reject two in a row.
+fn add_guidance(messages: &mut Vec<Message>, reply: Option<String>, guidance: String) {
+    let reply = reply.filter(|r| !r.trim().is_empty());
+    match (reply, messages.last_mut()) {
+        (None, Some(last)) if last.role == MessageRole::User => {
+            last.content = format!("{}\n\n{}", last.content, guidance);
+        }
+        (reply, _) => {
+            messages.extend(reply.map(Message::assistant));
+            messages.push(Message::user(guidance));
+        }
+    }
 }
 
 impl Pipeline {
@@ -159,32 +188,36 @@ impl Pipeline {
         eprintln!("[wyrtloom] task {} running", task_id);
 
         // ── execute + verify, again if the human asks for a retry ─────────────
+        // ── plan: build a profile-scoped prompt ──────────────────────────────
+        let mut messages =
+            vec![Message::system(&self.profile.system_prompt), Message::user(user_prompt)];
         let mut attempt = 1;
         loop {
-            let reason = match self.attempt(task_id, user_prompt) {
+            let Blocked { reason, reply } = match self.attempt(task_id, &messages) {
                 Ok(result) => return self.finish(task_id, "completed", result),
-                Err(reason) => reason,
+                Err(blocked) => blocked,
             };
             if debug_enabled() {
                 eprintln!("[wyrtloom] agent blocked: {}", reason);
             }
             match self.handle_blocked(task_id, title, reason, attempt < MAX_ATTEMPTS) {
-                Some(outcome) => return outcome,
-                None => attempt += 1,
+                Decision::Finished(outcome) => return outcome,
+                Decision::Retry { guidance } => {
+                    if let Some(text) = guidance {
+                        add_guidance(&mut messages, reply, text);
+                    }
+                    attempt += 1;
+                }
             }
             eprintln!("[wyrtloom] task {} retry ({}/{})", task_id, attempt, MAX_ATTEMPTS);
         }
     }
 
-    /// One LLM call: plan, execute, verify. Every call is logged, so retries are
-    /// accounted for. `Err` carries the reason the agent is blocked.
-    fn attempt(&self, task_id: TaskId, user_prompt: &str) -> Result<String, String> {
-        // ── plan: build a profile-scoped prompt ──────────────────────────────
+    /// One LLM call: execute and verify. Every call is logged, so retries are
+    /// accounted for.
+    fn attempt(&self, task_id: TaskId, messages: &[Message]) -> Result<String, Blocked> {
         let req = GenerationRequest {
-            messages: vec![
-                Message::system(&self.profile.system_prompt),
-                Message::user(user_prompt),
-            ],
+            messages: messages.to_vec(),
             max_output_tokens: self.profile.max_output_tokens,
             model: self.profile.model.clone(),
         };
@@ -202,7 +235,7 @@ impl Pipeline {
                         CallOutcome::Failed(reason.clone()),
                     ))
                     .ok();
-                return Err(reason);
+                return Err(Blocked { reason, reply: None });
             }
         };
         let raw = resp.full_text();
@@ -216,12 +249,15 @@ impl Pipeline {
         // ── verify: parse structured JSON output (finding 008) ────────────────
         match parse_llm_output(&raw) {
             Ok((false, result)) => Ok(result),
-            Ok((true, reason)) => Err(reason),
+            Ok((true, reason)) => Err(Blocked { reason, reply: Some(raw) }),
             Err(parse_err) => {
                 if debug_enabled() {
                     eprintln!("[wyrtloom] could not parse LLM output: {}", parse_err);
                 }
-                Err(format!("unparseable LLM output: {}", parse_err))
+                Err(Blocked {
+                    reason: format!("unparseable LLM output: {}", parse_err),
+                    reply: Some(raw),
+                })
             }
         }
     }
@@ -240,15 +276,16 @@ impl Pipeline {
         PipelineOutcome::Done { task_id, result }
     }
 
-    /// Ask the human how to proceed. `None` means "retry", which is offered and
-    /// honoured only while `can_retry`.
+    /// Ask the human how to proceed. Choosing "retry" runs the agent again as is;
+    /// free text runs it again with the text as guidance. Both are honoured only
+    /// while `can_retry`; after that, and for blank text, the task is blocked.
     fn handle_blocked(
         &self,
         task_id: TaskId,
         title: &str,
         reason: String,
         can_retry: bool,
-    ) -> Option<PipelineOutcome> {
+    ) -> Decision {
         // Sanitize reason before displaying to human (finding 007 carried through).
         let safe_reason: String = reason
             .chars()
@@ -272,14 +309,25 @@ impl Pipeline {
         let escalation = Escalation {
             task: task_id,
             prompt: format!(
-                "Agent is blocked on task '{}'.\nReason: {}\n\nHow should we proceed?",
-                title, safe_reason
+                "Agent is blocked on task '{}'.\nReason: {}\n\nHow should we proceed? {}",
+                title,
+                safe_reason,
+                if can_retry {
+                    "Free text is passed to the agent as guidance for another try."
+                } else {
+                    "No retries are left."
+                }
             ),
             options,
         };
 
-        Some(match self.escalation.escalate(escalation) {
-            Ok(HumanResponse::Chose(ref id)) if id == "retry" && can_retry => return None,
+        Decision::Finished(match self.escalation.escalate(escalation) {
+            Ok(HumanResponse::Chose(ref id)) if id == "retry" && can_retry => {
+                return Decision::Retry { guidance: None }
+            }
+            Ok(HumanResponse::FreeText(ref text)) if can_retry && !text.trim().is_empty() => {
+                return Decision::Retry { guidance: Some(text.trim().to_string()) }
+            }
             Ok(HumanResponse::Stop) => {
                 self.kanban
                     .block(

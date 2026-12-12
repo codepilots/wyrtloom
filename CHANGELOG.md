@@ -2,6 +2,21 @@
 
 ---
 
+## Guided retries (2026-12-12)
+
+- **Free text on an escalation now guides a retry.** It used to be discarded and the task
+  blocked. The agent is run again with its own blocked reply and the human's text added to the
+  conversation, within the same `MAX_ATTEMPTS` (3) limit as "Retry". Guidance carries over to
+  later attempts in the run. Blank text still blocks the task.
+- The model's reply is sent back in the assistant role, never as human instruction.
+- The escalation prompt says what free text does, or that no retries are left.
+
+The dashboard API is unaffected: its headless escalation never returns free text.
+
+Tests: 359 across the workspace, all green (4 new).
+
+---
+
 ## Pipeline outcomes match the board (2026-12-12)
 
 - **"Retry" now retries.** Choosing it on an escalation used to mark the task blocked. The

@@ -103,7 +103,8 @@ model only at genuine decision points ("pre-digestion before LLM"):
 4. **verify** — parse the model's **structured JSON** output (`{"status":"done"|"blocked",…}`).
    Unparseable output is treated as blocked, not assumed successful (hardening 008). On
    success the task transitions to `Done`; on block it escalates to a human via
-   `HumanEscalation`. Answering "retry" repeats steps 2–4, up to `MAX_ATTEMPTS` calls per run.
+   `HumanEscalation`. Answering "retry" repeats steps 3–4, and free text does the
+   same with the text added to the conversation as guidance, up to `MAX_ATTEMPTS` calls per run.
 
 The board is the source of truth for the outcome: `Done` is returned only once the board has
 recorded it, and a run that fails to claim a task leaves that task untouched.
