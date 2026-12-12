@@ -2,6 +2,15 @@
 
 ---
 
+## SQLite `file:` URIs refused (2026-12-12)
+
+- **Fix — path traversal through URI names.** `storage::validate_db_path` accepted
+  `file:%2e%2e/x.db`; SQLite decodes that and opens a file in the parent directory. `file:`
+  names are now refused. This covers every SQLite plugin and the config loader, which share
+  the check. Plain paths and `:memory:` are unaffected.
+
+---
+
 ## Guided retries (2026-12-12)
 
 - **Free text on an escalation now guides a retry.** It used to be discarded and the task

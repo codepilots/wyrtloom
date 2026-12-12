@@ -280,7 +280,8 @@ persists state through storage plugins. The security boundaries we defend:
     a fresh random key.
 - **`validate_db_path` is a `..` traversal screen, NOT a confinement boundary**
   (`storage.rs` lines 1-16). It permits **absolute paths and symlinks** — it only
-  blocks `ParentDir` components. DB paths must be **operator-trusted**; do not
+  blocks `ParentDir` components and SQLite `file:` URIs (which are percent-decoded, so
+  `file:%2e%2e/x` would otherwise hide one). DB paths must be **operator-trusted**; do not
   feed it untrusted input expecting it to jail writes to a directory.
 - **The module-cache byte limit counts source WASM, not compiled code.**
   `max_wasm_bytes` is a proxy: compiled machine code is typically several times
