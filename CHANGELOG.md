@@ -2,6 +2,20 @@
 
 ---
 
+## Nous as a selectable provider (2026-12-12)
+
+- **`wyrtloom-provider-nous` is in the plugin catalog**, so `wyrtloom.toml` can choose between
+  local Ollama (still the default) and hosted Nous. The steps are in the file's comments.
+- The API key comes from `NOUS_API_KEY` only, and is sent only to the hosted endpoint or
+  loopback, even if the config approves another host.
+- The provider is constructed before the databases, so a missing key leaves no files behind.
+- **Building now needs `../wyrtloom-provider-nous`** checked out beside this repo.
+
+Tests: 379 across the workspace, all green (3 new). Checked end to end against a local mock
+of the Nous API, not the live service.
+
+---
+
 ## Config-driven plugin loading (2026-12-12)
 
 - **The host loads the plugins `wyrtloom.toml` enables**, from a catalog compiled into it

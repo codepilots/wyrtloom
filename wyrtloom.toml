@@ -43,12 +43,27 @@ class        = "unsafe"
 implements   = [{ contract = "wyrtloom.kanban", version = "0.2.0" }]
 capabilities = [{ kind = "file_write", target = "." }]
 
+# Exactly one provider may be enabled. To use Nous instead of Ollama:
+#   1. [provider]: name = "nous", model = "Hermes-4-70B" (or another Nous model),
+#      base_url = "https://inference-api.nousresearch.com/v1"
+#   2. [security]: network_allowlist = ["inference-api.nousresearch.com"]
+#   3. swap the two `enabled` flags below
+#   4. set NOUS_API_KEY in the environment; never put the key in this file
 [[plugin]]
+enabled      = true
 name         = "plugin-provider-ollama"
 version      = "0.1.0"
 class        = "unsafe"
 implements   = [{ contract = "wyrtloom.provider", version = "0.1.0" }]
 capabilities = [{ kind = "network", target = "localhost" }]
+
+[[plugin]]
+enabled      = false
+name         = "wyrtloom-provider-nous"
+version      = "0.1.0"
+class        = "unsafe"
+implements   = [{ contract = "wyrtloom.provider", version = "0.1.0" }]
+capabilities = [{ kind = "network", target = "inference-api.nousresearch.com" }]
 
 [[plugin]]
 name         = "plugin-logger-sqlite"

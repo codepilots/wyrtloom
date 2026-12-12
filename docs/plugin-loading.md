@@ -41,6 +41,7 @@ setting would leave an operator believing it had taken effect.
 | Capability says `.` but the database is in `/etc` | Requirement is derived from the real path, not from a constant |
 | `base_url` points at a remote `https` host that was never approved | Its host must be declared and in `network_allowlist` |
 | `file:%2e%2e/x` hides a parent directory from the `..` check | `file:` URIs refused in `validate_db_path` |
+| A config editor points `base_url` at their own server to collect the provider's API key | The key is read from `NOUS_API_KEY`, never the config, and `NousProvider::from_env_at` sends it only to the hosted Nous endpoint or loopback |
 | Two plugins claim one contract, so load order decides which wins | Refused as ambiguous |
 | A required plugin is missing or disabled | Refused, naming the contract; there is no built-in fallback |
 | Unknown plugin name, or an entry left stale by an upgrade | Refused |
@@ -54,6 +55,13 @@ setting would leave an operator believing it had taken effect.
 - Capabilities of unsafe plugins are checked at boot and not enforced at run time. Paths are
   compared as text, so a symlink inside an allowed directory can lead out of it.
 - The dashboard API lists these entries but still wires its own plugins in code.
+
+## Choosing a provider
+
+Two providers are compiled in: `plugin-provider-ollama` (local, the default) and
+`wyrtloom-provider-nous` (hosted). Exactly one may be enabled, and `[provider] name` must match
+it. The steps to switch are in the comments of `wyrtloom.toml`. Nous needs `NOUS_API_KEY` in the
+environment, sends task prompts to a third party, and is billed per token.
 
 ## Adding a plugin
 

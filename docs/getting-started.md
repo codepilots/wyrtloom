@@ -107,7 +107,8 @@ The Rust toolchain is not on the default `PATH` in this environment. Put it on
 export PATH="/home/autumn/.hermes/profiles/coder/home/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:$PATH"
 ```
 
-Then build and test the workspace from the `wyrtloom` repo root:
+The workspace needs the `wyrtloom-config` and `wyrtloom-provider-nous` repos checked out beside it.
+Then build and test from the `wyrtloom` repo root:
 
 ```sh
 cargo build
@@ -156,6 +157,8 @@ Useful environment variables for the demo (all optional):
   declared by the plugin's entry and allowed by `[security]`.
 - `WYRTLOOM_LOGGER_DB` — path to a SQLite file for the call logger, with the same
   rules for `[storage] logger_db`.
+- `NOUS_API_KEY` — API key for the hosted Nous provider; required only when that provider
+  is enabled in `wyrtloom.toml`.
 - `WYRTLOOM_INTERACTIVE` — when set, the pipeline uses the interactive CLI human
   escalation instead of the scripted "stop" escalation.
 - `WYRTLOOM_DEBUG` — when set, the pipeline echoes model-derived content (off by

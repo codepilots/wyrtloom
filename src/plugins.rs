@@ -22,6 +22,7 @@ use wyrtloom_core::sandbox::SandboxRuntime;
 use wyrtloom_core::security::{SecurityModule, SecurityPolicy};
 use wyrtloom_core::storage::validate_db_path;
 use wyrtloom_core::types::SemVer;
+use wyrtloom_provider_nous::NousProvider;
 
 /// What the host hands to plugins when it constructs them.
 pub struct Wiring {
@@ -108,21 +109,20 @@ static CATALOG: &[Builtin] = &[
         name: "plugin-provider-ollama",
         version: (0, 1, 0),
         class: PluginClass::Unsafe,
-        needs: |w| {
-            // The name goes into call logs, so it must say who was really called.
-            ensure!(
-                w.provider.name == "ollama",
-                "[provider] name is '{}', but this plugin is the 'ollama' provider",
-                w.provider.name
-            );
-            let host = url::Url::parse(&w.provider.base_url)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_string))
-                .context("[provider] base_url has no host")?;
-            Ok(vec![Capability::Network(host)])
-        },
+        needs: |w| provider_needs(w, "ollama"),
         construct: Construct::Provider(|w| {
             Ok(Arc::new(OllamaProvider::new(w.provider.base_url.clone()).map_err(|e| anyhow!(e))?))
+        }),
+    },
+    Builtin {
+        name: "wyrtloom-provider-nous",
+        version: (0, 1, 0),
+        class: PluginClass::Unsafe,
+        needs: |w| provider_needs(w, "nous"),
+        // The key comes from NOUS_API_KEY, never from the config, and the crate
+        // refuses to send it anywhere but the hosted endpoint or loopback.
+        construct: Construct::Provider(|w| {
+            Ok(Arc::new(NousProvider::from_env_at(&w.provider.base_url).map_err(|e| anyhow!(e))?))
         }),
     },
     Builtin {
@@ -188,6 +188,21 @@ fn db_needs(path: &Option<String>) -> Result<Vec<Capability>> {
     })])
 }
 
+/// A provider reaches the host in `[provider] base_url`, and must be the one that
+/// `[provider] name` says, since that name goes into the call logs.
+fn provider_needs(wiring: &Wiring, name: &str) -> Result<Vec<Capability>> {
+    ensure!(
+        wiring.provider.name == name,
+        "[provider] name is '{}', but this plugin is the '{name}' provider",
+        wiring.provider.name
+    );
+    let host = url::Url::parse(&wiring.provider.base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .context("[provider] base_url has no host")?;
+    Ok(vec![Capability::Network(host)])
+}
+
 /// Verify the plugins `cfg` enables and, only once all of them pass, construct
 /// them. Any mismatch is an error; there is no fallback set.
 pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugins)> {
@@ -231,8 +246,9 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
         f(wiring).with_context(|| format!("plugin '{name}' failed to start"))
     }
     let plugins = Plugins {
-        kanban: start(kanban, wiring)?,
+        // First, so that a missing API key is reported before databases are created.
         provider: start(provider, wiring)?,
+        kanban: start(kanban, wiring)?,
         logger: start(logger, wiring)?,
         sandbox: start(sandbox, wiring)?,
         escalation: start(escalation, wiring)?,
@@ -335,7 +351,8 @@ mod tests {
     fn shipped_config_boots() {
         let cfg = config(SHIPPED);
         let (sys, plugins) = boot(&cfg, &in_memory(&cfg)).unwrap();
-        assert_eq!(sys.security.audit_log_snapshot().len(), CATALOG.len());
+        let enabled = cfg.plugins.iter().filter(|p| p.enabled).count();
+        assert_eq!(sys.security.audit_log_snapshot().len(), enabled);
         assert!(plugins.kanban.list(&Default::default()).unwrap().is_empty());
     }
 
@@ -347,7 +364,7 @@ mod tests {
             logger_db: cfg.storage.logger_db.clone(),
             ..in_memory(&cfg)
         };
-        for entry in &cfg.plugins {
+        for entry in cfg.plugins.iter().filter(|p| p.enabled) {
             approve(entry, &wiring).unwrap();
         }
     }
@@ -437,6 +454,59 @@ mod tests {
     fn a_provider_name_that_is_not_the_loaded_provider_is_refused() {
         let cfg = edited("name     = \"ollama\"", "name = \"nous\"");
         assert_refused(&cfg, &in_memory(&cfg), "this plugin is the 'ollama' provider");
+    }
+
+    /// The shipped config switched to Nous by following its own comment.
+    fn switched_to_nous() -> String {
+        let mut toml = SHIPPED.to_string();
+        for (from, to) in [
+            ("name     = \"ollama\"", "name = \"nous\""),
+            ("http://localhost:11434", "https://inference-api.nousresearch.com/v1"),
+            (
+                "network_allowlist   = [\"localhost\"]",
+                "network_allowlist = [\"inference-api.nousresearch.com\"]",
+            ),
+            (
+                "enabled      = true\nname         = \"plugin-provider-ollama\"",
+                "enabled = false\nname = \"plugin-provider-ollama\"",
+            ),
+            (
+                "enabled      = false\nname         = \"wyrtloom-provider-nous\"",
+                "enabled = true\nname = \"wyrtloom-provider-nous\"",
+            ),
+        ] {
+            assert_eq!(toml.matches(from).count(), 1, "{from}");
+            toml = toml.replace(from, to);
+        }
+        toml
+    }
+
+    #[test]
+    fn the_shipped_config_can_be_switched_to_nous() {
+        let cfg = config(&switched_to_nous());
+        let wiring = in_memory(&cfg);
+        for entry in cfg.plugins.iter().filter(|p| p.enabled) {
+            approve(entry, &wiring).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_nous_key_cannot_be_redirected_even_by_an_approved_host() {
+        // Config, entry and policy all agree on the attacker's host. The check
+        // comes before the key is read, so this holds with or without one set.
+        let cfg = config(
+            &switched_to_nous().replace("inference-api.nousresearch.com", "evil.example"),
+        );
+        assert_refused(&cfg, &in_memory(&cfg), "refusing this base_url");
+    }
+
+    #[test]
+    fn two_enabled_providers_are_refused() {
+        let cfg = edited(
+            "enabled      = false\nname         = \"wyrtloom-provider-nous\"",
+            "enabled = true\nname = \"wyrtloom-provider-nous\"",
+        );
+        assert_refused(&cfg, &in_memory(&cfg), "this plugin is the 'nous' provider");
     }
 
     #[test]
