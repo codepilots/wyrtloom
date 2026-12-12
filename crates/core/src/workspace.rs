@@ -118,7 +118,8 @@ pub trait Workspace: Send + Sync {
     }
 
     /// Make sure the card has a branch. With `fresh` it starts over from where it
-    /// will be merged; otherwise an existing branch is kept.
+    /// will be merged; otherwise an existing branch is kept, though
+    /// one without changes of its own may be brought up to date.
     fn open(&self, branch: &Branch, fresh: bool) -> Result<(), WorkspaceError>;
 
     /// The text files at `paths`, with folders expanded, all from one commit.

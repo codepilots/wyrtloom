@@ -86,6 +86,10 @@ pub struct Task {
     /// Whether a person has asked to stop it while it runs.
     #[serde(default)]
     pub stopping: bool,
+    /// Whether it has a conversation that [`continue_run`](KanbanBoard::continue_run)
+    /// could go on with now.
+    #[serde(default)]
+    pub can_continue: bool,
 }
 
 /// Files of a project that a card works on. See `docs/git-and-locks.md`.
@@ -230,6 +234,17 @@ pub struct PartResult {
     pub result: String,
 }
 
+/// Whether an agent may be sent this. Boards call this.
+pub fn check_guidance(text: &str) -> Result<(), KanbanError> {
+    if text.trim().is_empty() {
+        return Err(KanbanError::InvalidAnswer("guidance is empty"));
+    }
+    if text.len() > MAX_ANSWER_BYTES {
+        return Err(KanbanError::InvalidAnswer("guidance is too long"));
+    }
+    Ok(())
+}
+
 impl Question {
     pub fn block_reason(&self) -> BlockReason {
         BlockReason {
@@ -241,13 +256,10 @@ impl Question {
     /// Whether `answer` is one this question accepts. Boards call this.
     pub fn check(&self, answer: &HumanResponse) -> Result<(), KanbanError> {
         let retries = match answer {
-            HumanResponse::FreeText(text) if text.trim().is_empty() => {
-                return Err(KanbanError::InvalidAnswer("guidance is empty"))
+            HumanResponse::FreeText(text) => {
+                check_guidance(text)?;
+                true
             }
-            HumanResponse::FreeText(text) if text.len() > MAX_ANSWER_BYTES => {
-                return Err(KanbanError::InvalidAnswer("guidance is too long"))
-            }
-            HumanResponse::FreeText(_) => true,
             HumanResponse::Chose(id) if id == "retry" => true,
             HumanResponse::Chose(id) if id == "skip" => false,
             HumanResponse::Chose(id) if id == "approve" && self.plan.is_some() => false,
@@ -261,8 +273,11 @@ impl Question {
     }
 }
 
-/// A run's conversation, kept while its question waits for an answer. It leaves
-/// out the system prompt, which must always come from the current profile.
+/// What an agent is told if its card is continued without guidance.
+const GO_ON: &str = "Go on with the task from where you left off.";
+
+/// A run's conversation, kept so that the card can go on later. It leaves out
+/// the system prompt, which must always come from the current profile.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Checkpoint {
     /// What was sent: user and assistant messages only.
@@ -294,6 +309,18 @@ impl Checkpoint {
                 self.turns.push(Message::user(guidance));
             }
         }
+    }
+
+    /// Go on after a run that has ended, however it did, with guidance if there is any.
+    /// A person decided this, so the count of attempts starts anew.
+    pub fn go_on(&mut self, guidance: Option<&str>) {
+        match guidance {
+            Some(text) => self.add_guidance(text),
+            // Without a reply there is nothing to add: it was never answered.
+            None if self.reply.is_some() => self.add_guidance(GO_ON),
+            None => {}
+        }
+        self.attempts = 0;
     }
 
     /// Extend the conversation with the results of the parts it asked for. They have
@@ -373,6 +400,8 @@ pub enum KanbanError {
     InvalidWork(&'static str),
     #[error("card {0} is using the same files")]
     FilesHeld(TaskId),
+    #[error("there is no conversation to go on with")]
+    NothingToContinue,
     #[error("there is nothing to cancel")]
     NothingToCancel,
     #[error("task not found: {0}")]
@@ -571,6 +600,32 @@ pub trait KanbanBoard: Send + Sync {
     ) -> Result<(), KanbanError> {
         let _ = (id, question, actor);
         Err(KanbanError::Storage("changes not supported by this board".into()))
+    }
+
+    /// Keep the conversation of a `Running` card, in place of any kept earlier, for
+    /// [`continue_run`](Self::continue_run) (v0.6.0). Unlike a
+    /// [checkpoint](Self::checkpoint) it outlasts moves of the card. Whatever else
+    /// saves a conversation keeps it too.
+    fn keep(&self, id: TaskId, conversation: &Checkpoint) -> Result<(), KanbanError> {
+        let _ = (id, conversation);
+        Ok(())
+    }
+
+    /// Queue a card whose run has ended, in whatever way, to go on with the
+    /// conversation it [kept](Self::keep), atomically (v0.6.0). Guidance, if any, is
+    /// recorded in the history. This alone may take a card out of `Done`.
+    ///
+    /// `NothingToContinue` unless [`Task::can_continue`]. That is never so after
+    /// [`request_run`](Self::request_run), which starts over, until the new run has
+    /// begun, nor once a person has thrown the card's changes away.
+    fn continue_run(
+        &self,
+        id: TaskId,
+        actor: ActorId,
+        guidance: Option<String>,
+    ) -> Result<(), KanbanError> {
+        let _ = (id, actor, guidance);
+        Err(KanbanError::Storage("continuing not supported by this board".into()))
     }
 
     /// Take back a run that has not started, or stop a card that waits for its

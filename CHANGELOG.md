@@ -2,6 +2,15 @@
 
 ---
 
+## Continuing a card (2026-12-12)
+
+- **A card can go on from where it left off**, with optional guidance, however its run ended: done, merged, failed,
+  stopped, interrupted, or out of tries or calls. Not after its changes were discarded. See
+  `docs/blocked-agent-replies.md`.
+- Existing databases migrate in place. Cards that ended before this have no conversation to go on with.
+
+---
+
 ## Agents that work in steps (2026-12-12)
 
 - **An agent can use several tools and act on the results.** On a card with files it can list, search, read, edit,

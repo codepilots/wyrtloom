@@ -84,7 +84,7 @@ five files:
 - An unusable reply is sent back with what is wrong. Three in a row end the run.
 - The same step three times in a row ends the run.
 - A run that ends at one of these limits asks a person, who can let it go on. Only using up `max_calls` blocks the card
-  for good, until it is run anew.
+  until it is continued or run anew, which counts from zero.
 - **Context:** Ollama uses 4096 tokens unless told otherwise and silently drops the oldest text. `[provider]
   context_tokens` (default 8192) sets it, and the host drops old tool results first, leaving a note. Set it higher for
   a hosted model, or much less is sent at once than it can take.

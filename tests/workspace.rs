@@ -539,6 +539,78 @@ fn a_person_can_stop_a_running_card_and_let_it_go_on() {
 }
 
 #[test]
+fn a_merged_card_can_be_continued_from_what_was_merged() {
+    let r = stepper(|n, last| match n {
+        0 => uses(r#"{"tool":"write","path":"a","content":"first\n"}"#),
+        1 | 3 => FINISHED.into(),
+        _ => {
+            assert!(last.starts_with("now b") && last.contains("first") && last.contains("by hand"), "{last}");
+            uses(r#"{"tool":"write","path":"b","content":"second\n"}"#)
+        }
+    });
+    let id = r.card("go", &["a", "b"], &["c"]);
+    r.run_all();
+    r.merge(id);
+    // Someone has been at work since.
+    std::fs::write(r.dir.path().join("c"), "by hand\n").unwrap();
+    git(r.dir.path(), &["commit", "-qam", "c"]);
+
+    r.board.continue_run(id, "human:a".into(), Some("now b".into())).unwrap();
+    r.run_all();
+    {
+        let seen = r.provider.seen.lock().unwrap();
+        let said: Vec<_> = seen[2].messages[1..].iter().map(|m| m.content.as_str()).collect();
+        assert!(said[0] == "go" && said[1] == FINISHED && said[2].starts_with("now b"), "{said:?}");
+    }
+    assert_eq!(r.get(id).question.as_ref().unwrap().reason, "Changes to 1 file are ready to be merged.");
+    r.merge(id);
+    assert_eq!((r.merged("a"), r.merged("b")), ("first".into(), "second".into()));
+}
+
+#[test]
+fn an_interrupted_card_goes_on_with_the_changes_it_had_made() {
+    let r = stepper(|n, last| match n {
+        0 => uses(r#"{"tool":"write","path":"a","content":"half\n"}"#),
+        1 => panic!("the program dies"),
+        _ => {
+            assert!(last.starts_with("go") && last.contains("half"), "{last}");
+            assert!(last.contains("already have your earlier changes"));
+            FINISHED.into()
+        }
+    });
+    let id = r.card("go", &["a"], &[]);
+    let worker = r.worker(1);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.run_next())).is_err());
+    worker.recover().unwrap();
+    assert!(r.get(id).can_continue && !r.get(id).holds_files);
+    r.board.continue_run(id, "human:a".into(), None).unwrap();
+    r.run_all();
+    r.merge(id);
+    assert_eq!(r.merged("a"), "half");
+}
+
+#[test]
+fn a_card_that_used_up_its_calls_can_be_continued() {
+    let r = Rig {
+        steps: Some(StepLimits { max_calls: 1, ..STEPS }),
+        ..stepper(|n, _| match n {
+            0 => uses(r#"{"tool":"write","path":"a","content":"x\n"}"#),
+            _ => FINISHED.into(),
+        })
+    };
+    let mut worker = r.worker(1);
+    worker.pipeline.delegation = None;
+    let id = r.card("go", &["a"], &[]);
+    worker.run_next().unwrap();
+    let task = r.get(id);
+    assert!(task.block_reason.unwrap().reason.contains("used up") && task.can_continue);
+    r.board.continue_run(id, "human:a".into(), None).unwrap();
+    worker.run_next().unwrap();
+    r.merge(id);
+    assert_eq!(r.merged("a"), "x");
+}
+
+#[test]
 fn a_large_folder_is_named_and_looked_into() {
     let r = stepper(|n, last| match n {
         0 => {

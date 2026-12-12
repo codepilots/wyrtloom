@@ -61,7 +61,8 @@ The contract ids and their v0.1 floor versions come from
 - **Contract id / version:** `wyrtloom.kanban` — floor `0.1.0`; `plugin-kanban-sqlite`
   **declares `0.6.0`** (`0.2.0` added the defaulted `list`; `0.3.0` run requests and stored
   results; `0.4.0` questions and answers; `0.5.0` delegation and waiting runs;
-  `0.6.0` project files and locks, and stopping a running card).
+  `0.6.0` project files and locks, stopping a running card,
+  and continuing one whose run has ended).
 - **Source:** `kanban.rs`
 - **Implemented by:** `plugin-kanban-sqlite`
 
@@ -135,6 +136,11 @@ pub trait KanbanBoard: Send + Sync {
 
     /// Mark a card done whose changes have just been merged.
     fn accept_changes(&self, id: TaskId, question: Uuid, actor: ActorId)
+        -> Result<(), KanbanError>;
+    /// Keep a running card's conversation beyond its run.
+    fn keep(&self, id: TaskId, conversation: &Checkpoint) -> Result<(), KanbanError>;
+    /// Queue a card whose run has ended to go on with it. See blocked-agent-replies.md.
+    fn continue_run(&self, id: TaskId, actor: ActorId, guidance: Option<String>)
         -> Result<(), KanbanError>;
 }
 ```

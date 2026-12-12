@@ -13,7 +13,7 @@ use std::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 use wyrtloom_core::escalation::HumanResponse;
 use wyrtloom_core::kanban::{
-    is_legal_transition, BlockReason, BlockedBy, Checkpoint, KanbanBoard, KanbanError, NewTask,
+    check_guidance, is_legal_transition, BlockReason, BlockedBy, Checkpoint, KanbanBoard, KanbanError, NewTask,
     Part, PartResult, Plan, Question, StateChange, Task, TaskQuery, TaskState, Work,
 };
 use wyrtloom_core::storage::validate_db_path;
@@ -97,6 +97,8 @@ impl SqliteKanbanBoard {
             ("locked", "INTEGER NOT NULL DEFAULT 0"),
             // Whether a person wants its run to end.
             ("stopping", "INTEGER NOT NULL DEFAULT 0"),
+            // The last conversation. Moves clear `checkpoint`, but not this.
+            ("kept", "TEXT"),
         ] {
             let exists: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name = ?1)",
@@ -105,6 +107,9 @@ impl SqliteKanbanBoard {
             )?;
             if !exists {
                 conn.execute(&format!("ALTER TABLE tasks ADD COLUMN {column} {kind}"), [])?;
+                if column == "kept" {
+                    conn.execute("UPDATE tasks SET kept = checkpoint", [])?;
+                }
             }
         }
         Ok(())
@@ -325,11 +330,7 @@ impl KanbanBoard for SqliteKanbanBoard {
             if from != TaskState::Running {
                 return Err(KanbanError::IllegalTransition { from, to: TaskState::Blocked });
             }
-            exec(
-                conn,
-                "UPDATE tasks SET checkpoint = ?1 WHERE id = ?2",
-                params![to_json(&checkpoint)?, id.to_string()],
-            )?;
+            save_checkpoint(conn, id, &checkpoint)?;
             split(conn, id, &from, actor, &plan)
         })
     }
@@ -421,11 +422,11 @@ impl KanbanBoard for SqliteKanbanBoard {
             block_inner(conn, id, actor, question.block_reason())?;
             // The run can go on from here, so its files stay as they are.
             conn.execute(
-                "UPDATE tasks SET question = ?1, checkpoint = ?2, locked = ?3 WHERE id = ?4",
-                params![to_json(&question)?, to_json(&checkpoint)?, locked, id.to_string()],
+                "UPDATE tasks SET question = ?1, locked = ?2 WHERE id = ?3",
+                params![to_json(&question)?, locked, id.to_string()],
             )
             .map_err(|e| KanbanError::Storage(format!("question (code {})", sqlite_code(&e))))?;
-            Ok(())
+            save_checkpoint(conn, id, &checkpoint)
         })
     }
 
@@ -450,10 +451,11 @@ impl KanbanBoard for SqliteKanbanBoard {
                         blocked_by: BlockedBy::Human(actor.clone()),
                     };
                     conn.execute(
+                        // Changes that were thrown away must not come back by continuing.
                         "UPDATE tasks SET block_reason = ?1, question = NULL, checkpoint = NULL,
-                                locked = 0
+                                locked = 0, kept = CASE WHEN ?3 THEN NULL ELSE kept END
                          WHERE id = ?2",
-                        params![to_json(&reason)?, id.to_string()],
+                        params![to_json(&reason)?, id.to_string(), open.changes.is_some()],
                     )
                     .map_err(storage)?;
                     let blocked = TaskState::Blocked;
@@ -489,12 +491,55 @@ impl KanbanBoard for SqliteKanbanBoard {
             };
             transition_inner(conn, id, TaskState::Todo, actor.clone(), Some(note))?;
             transition_inner(conn, id, TaskState::Ready, actor, Some("run resumed".into()))?;
-            conn.execute(
-                "UPDATE tasks SET checkpoint = ?1, run_requested_at = ?2, locked = ?3 WHERE id = ?4",
-                params![to_json(&checkpoint)?, Timestamp::now().0.to_rfc3339(), locked, id.to_string()],
-            )
-            .map_err(storage)?;
-            Ok(())
+            queue_checkpoint(conn, id, &checkpoint, locked)
+        })
+    }
+
+    fn keep(&self, id: TaskId, conversation: &Checkpoint) -> Result<(), KanbanError> {
+        exec(
+            &*self.lock()?,
+            "UPDATE tasks SET kept = ?1 WHERE id = ?2 AND state = 'Running'",
+            params![to_json(conversation)?, id.to_string()],
+        )
+        .map(|_| ())
+    }
+
+    fn continue_run(
+        &self,
+        id: TaskId,
+        actor: ActorId,
+        guidance: Option<String>,
+    ) -> Result<(), KanbanError> {
+        self.in_transaction(|conn| {
+            let task = get_inner(conn, id)?;
+            if !task.can_continue {
+                return Err(KanbanError::NothingToContinue);
+            }
+            let mut checkpoint =
+                conversation(conn, id, "kept")?.ok_or(KanbanError::NothingToContinue)?;
+            let note = match &guidance {
+                Some(text) => {
+                    check_guidance(text)?;
+                    format!("continued: {}", text.trim())
+                }
+                None => "continued".into(),
+            };
+            checkpoint.go_on(guidance.as_deref());
+            // Files it still has stay with it. Any others it has to ask for again.
+            let locked = is_locked(conn, id)?;
+            match &task.state {
+                TaskState::Backlog | TaskState::Blocked => {
+                    transition_inner(conn, id, TaskState::Todo, actor.clone(), Some(note))?;
+                }
+                // No legal transition, so that nobody undoes a finished card by a plain move.
+                done @ TaskState::Done => {
+                    exec(conn, "UPDATE tasks SET state = 'Todo' WHERE id = ?1", params![id.to_string()])?;
+                    record(conn, id, done, &TaskState::Todo, actor.clone(), Some(note))?;
+                }
+                same => record(conn, id, same, same, actor.clone(), Some(note))?,
+            }
+            request_run_inner(conn, id, actor, task.prompt, "run resumed")?;
+            queue_checkpoint(conn, id, &checkpoint, locked)
         })
     }
 
@@ -912,12 +957,31 @@ fn resume_parent(conn: &Connection, id: TaskId, split: &str) -> Result<(), Kanba
     let note = "its parts are done".to_string();
     transition_inner(conn, id, TaskState::Todo, actor.clone(), Some(note))?;
     transition_inner(conn, id, TaskState::Ready, actor, Some("run resumed".into()))?;
+    queue_checkpoint(conn, id, &checkpoint, locked)
+}
+
+/// Let a card that has just become `Ready` go on with `checkpoint`.
+fn queue_checkpoint(
+    conn: &Connection,
+    id: TaskId,
+    checkpoint: &Checkpoint,
+    locked: bool,
+) -> Result<(), KanbanError> {
     exec(
         conn,
-        "UPDATE tasks SET checkpoint = ?1, run_requested_at = ?2, locked = ?3 WHERE id = ?4",
-        params![to_json(&checkpoint)?, Timestamp::now().0.to_rfc3339(), locked, id.to_string()],
+        "UPDATE tasks SET run_requested_at = ?1, locked = ?2 WHERE id = ?3",
+        params![Timestamp::now().0.to_rfc3339(), locked, id.to_string()],
     )?;
-    Ok(())
+    save_checkpoint(conn, id, checkpoint)
+}
+
+fn save_checkpoint(conn: &Connection, id: TaskId, checkpoint: &Checkpoint) -> Result<(), KanbanError> {
+    exec(
+        conn,
+        "UPDATE tasks SET checkpoint = ?1, kept = ?1 WHERE id = ?2",
+        params![to_json(checkpoint)?, id.to_string()],
+    )
+    .map(|_| ())
 }
 
 fn request_run_inner(
@@ -948,7 +1012,7 @@ fn request_run_inner(
     // A repeated request keeps its place in the queue.
     exec(
         conn,
-        "UPDATE tasks SET prompt = ?1, result = NULL, question = NULL, checkpoint = NULL,
+        "UPDATE tasks SET prompt = ?1, result = NULL, question = NULL, checkpoint = NULL, kept = NULL,
                 run_requested_at = COALESCE(run_requested_at, ?2)
          WHERE id = ?3",
         params![prompt, Timestamp::now().0.to_rfc3339(), id.to_string()],
@@ -961,8 +1025,17 @@ fn to_json(value: &impl serde::Serialize) -> Result<String, KanbanError> {
 }
 
 fn checkpoint_inner(conn: &Connection, id: TaskId) -> Result<Option<Checkpoint>, KanbanError> {
+    conversation(conn, id, "checkpoint")
+}
+
+/// The conversation in `column`, which is `checkpoint` or `kept`.
+fn conversation(
+    conn: &Connection,
+    id: TaskId,
+    column: &'static str,
+) -> Result<Option<Checkpoint>, KanbanError> {
     let json: Option<String> = conn
-        .query_row("SELECT checkpoint FROM tasks WHERE id = ?1", params![id.to_string()], |r| r.get(0))
+        .query_row(&format!("SELECT {column} FROM tasks WHERE id = ?1"), params![id.to_string()], |r| r.get(0))
         .map_err(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => KanbanError::NotFound(id),
             e => KanbanError::Storage(format!("checkpoint (code {})", sqlite_code(&e))),
@@ -1062,21 +1135,22 @@ fn get_inner(conn: &Connection, id: TaskId) -> Result<Task, KanbanError> {
     #[allow(clippy::type_complexity)]
     let (
         title, state_str, actor, depends_json, block_json, created_at_str, prompt, result,
-        run_requested, question_json, parent, run_when_ready,
+        run_requested, question_json, parent, run_when_ready, kept,
     ): (
         String, String, Option<String>, String, Option<String>, String, Option<String>,
-        Option<String>, bool, Option<String>, Option<String>, bool,
+        Option<String>, bool, Option<String>, Option<String>, bool, bool,
     ) = conn
         .query_row(
             "SELECT title, state, actor, depends_on, block_reason, created_at, prompt, result,
-                    run_requested_at IS NOT NULL, question, parent, run_when_ready IS NOT NULL
+                    run_requested_at IS NOT NULL, question, parent, run_when_ready IS NOT NULL,
+                    kept IS NOT NULL AND waiting_split IS NULL
              FROM tasks WHERE id = ?1",
             params![id.to_string()],
             |row| {
                 Ok((
                     row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?,
                     row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?,
-                    row.get(11)?,
+                    row.get(11)?, row.get(12)?,
                 ))
             },
         )
@@ -1154,10 +1228,14 @@ fn get_inner(conn: &Connection, id: TaskId) -> Result<Task, KanbanError> {
         _ => None,
     };
     let running = state == TaskState::Running;
+    // A claimed card is about to run.
+    let at_rest = !running && state != TaskState::Archived && !run_requested && !run_when_ready
+        && (state != TaskState::Ready || actor.is_none());
     let work_files = work.as_ref().is_some_and(|w| !w.files.is_empty());
     Ok(Task {
         id, title, state, actor, depends_on, block_reason, history, created_at, prompt, result,
         run_requested, question, run_when_ready, work, waiting_for_files,
+        can_continue: kept && at_rest,
         holds_files: work_files && is_locked(conn, id)?,
         // It says nothing about a card that has ended its run since.
         stopping: running
@@ -1192,6 +1270,108 @@ mod tests {
 
     fn new_task(title: &str) -> NewTask {
         NewTask { title: title.into(), actor: "human:test".into(), depends_on: vec![], work: None }
+    }
+
+    /// A card that is running, with its conversation kept.
+    fn conversing(b: &SqliteKanbanBoard) -> TaskId {
+        let id = b.create(new_task("t")).unwrap();
+        assert!(!b.get(id).unwrap().can_continue, "it has never run");
+        b.request_run(id, "human:a".into(), Some("go".into())).unwrap();
+        b.claim(id, "w".into()).unwrap();
+        b.transition(id, TaskState::Running, "w".into(), None).unwrap();
+        let said = Checkpoint { reply: Some("REPLY".into()), attempts: 3, ..Checkpoint::new("go") };
+        b.keep(id, &said).unwrap();
+        assert!(!b.get(id).unwrap().can_continue, "it is running");
+        id
+    }
+
+    #[test]
+    fn a_card_goes_on_however_its_run_ended() {
+        type End = fn(&SqliteKanbanBoard, TaskId);
+        let ends: [End; 3] = [
+            |b, id| b.complete(id, "w".into(), "completed".into(), "R".into()).unwrap(),
+            |b, id| {
+                let blocked_by = BlockedBy::Human("h".into());
+                b.block(id, "w".into(), BlockReason { reason: "broke".into(), blocked_by }).unwrap()
+            },
+            |b, id| b.transition(id, TaskState::Todo, "human:a".into(), None).unwrap(),
+        ];
+        for end in ends {
+            let b = board();
+            let id = conversing(&b);
+            end(&b, id);
+            assert!(b.get(id).unwrap().can_continue && b.checkpoint(id).unwrap().is_none());
+
+            for bad in [" ".to_string(), "x".repeat(wyrtloom_core::kanban::MAX_ANSWER_BYTES + 1)] {
+                let err = b.continue_run(id, "human:b".into(), Some(bad)).unwrap_err();
+                assert!(matches!(err, KanbanError::InvalidAnswer(_)));
+            }
+            assert!(b.get(id).unwrap().can_continue, "nothing has changed");
+
+            b.continue_run(id, "human:b".into(), Some(" in blue ".into())).unwrap();
+            let task = b.next_run().unwrap().unwrap();
+            assert_eq!((task.id, task.prompt.as_deref(), task.result), (id, Some("go"), None));
+            let notes = task.history.iter().filter(|h| h.reason.as_deref() == Some("continued: in blue"));
+            assert_eq!(notes.map(|h| h.actor.as_str()).collect::<Vec<_>>(), ["human:b"]);
+            let run = b.checkpoint(id).unwrap().unwrap();
+            let said: Vec<_> = run.turns.iter().map(|m| m.content.as_str()).collect();
+            assert_eq!((said, run.attempts), (vec!["go", "REPLY", "in blue"], 0));
+            assert!(run.is_resumable());
+            let err = b.continue_run(id, "human:b".into(), None).unwrap_err();
+            assert!(matches!(err, KanbanError::NothingToContinue), "it is queued already");
+
+            // Taking it back loses neither the conversation nor the guidance.
+            b.cancel(id, "human:b".into()).unwrap();
+            b.continue_run(id, "human:b".into(), None).unwrap();
+            assert_eq!(b.checkpoint(id).unwrap().unwrap().turns.len(), 3);
+        }
+    }
+
+    #[test]
+    fn a_continued_card_is_told_to_go_on_if_nothing_else_is_said() {
+        let b = board();
+        let id = conversing(&b);
+        b.complete(id, "w".into(), "completed".into(), "R".into()).unwrap();
+        b.continue_run(id, "human:a".into(), None).unwrap();
+        let run = b.checkpoint(id).unwrap().unwrap();
+        assert!(run.turns.len() == 3 && run.turns[2].content.starts_with("Go on"));
+    }
+
+    #[test]
+    fn what_was_started_over_or_thrown_away_cannot_be_continued() {
+        let b = board();
+        let refused = |id| {
+            assert!(!b.get(id).unwrap().can_continue);
+            let err = b.continue_run(id, "human:a".into(), None).unwrap_err();
+            assert!(matches!(err, KanbanError::NothingToContinue), "{err}");
+        };
+        let id = conversing(&b);
+        refused(id);
+        b.transition(id, TaskState::Todo, "human:a".into(), None).unwrap();
+        b.request_run(id, "human:a".into(), None).unwrap();
+        refused(id);
+        b.cancel(id, "human:a".into()).unwrap();
+        refused(id);
+        // A late worker cannot bring it back either.
+        b.keep(id, &Checkpoint::new("old")).unwrap();
+        refused(id);
+
+        for (changes, kept) in [(None, true), (Some("c".to_string()), false)] {
+            let id = conversing(&b);
+            let question = Question {
+                id: Uuid::new_v4(),
+                reason: "?".into(),
+                can_retry: false,
+                asked_at: Timestamp::now(),
+                plan: None,
+                changes: changes.map(|commit| wyrtloom_core::kanban::Proposal { commit, result: "R".into() }),
+            };
+            let open = question.id;
+            b.ask(id, "w".into(), question, Checkpoint::new("go")).unwrap();
+            assert!(b.get(id).unwrap().can_continue, "also when its tries are used up");
+            b.answer(id, open, "human:a".into(), HumanResponse::Stop).unwrap();
+            assert_eq!(b.get(id).unwrap().can_continue, kept);
+        }
     }
 
     #[test]

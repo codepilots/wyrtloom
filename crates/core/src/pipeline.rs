@@ -378,6 +378,8 @@ impl Pipeline {
             }
         }
         loop {
+            // From here on it can be continued, even if the program dies.
+            self.keep(task_id, &run);
             run.attempts += 1;
             let made = match (&desk, self.steps) {
                 (Some(desk), Some(limits)) => {
@@ -392,11 +394,12 @@ impl Pipeline {
             let mut proposed = None;
             let mut reason = match made {
                 Ok(Attempt::Done { result, files: changes, raw }) => {
+                    // The next message, if any, answers this reply.
+                    run.reply = Some(raw);
+                    self.keep(task_id, &run);
                     let Some(desk) = &desk else {
                         return self.finish(task_id, "completed", result);
                     };
-                    // The next reply, if any, answers this one.
-                    run.reply = Some(raw);
                     match self.deliver(task_id, desk, &changes, result, &run) {
                         Ok(outcome) => return outcome,
                         Err(why) => format!("the agent's changes cannot be used: {why}"),
@@ -527,7 +530,7 @@ impl Pipeline {
             let Some(last) = steps.next() else {
                 return pause(format!(
                     "The agent has used all its {} replies and is not done. What it changed is kept. \
-                     Retry to let it go on.",
+                     Continue to let it go on.",
                     limits.max_steps
                 ));
             };
@@ -765,6 +768,13 @@ impl Pipeline {
                     unusable: true,
                 })
             }
+        }
+    }
+
+    /// Failing costs only the chance to continue the card later.
+    fn keep(&self, task_id: TaskId, run: &Checkpoint) {
+        if let Err(e) = self.kanban.keep(task_id, run) {
+            eprintln!("[wyrtloom] the conversation could not be kept: {e}");
         }
     }
 

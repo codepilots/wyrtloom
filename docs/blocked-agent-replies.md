@@ -31,7 +31,24 @@ again, and the worker picks the conversation up where it stopped.
 4. The worker takes the task from the normal queue, finds the checkpoint and resumes.
 
 A run still makes at most 3 LLM calls (`MAX_ATTEMPTS`), counted across answers. After the last one
-only Skip and Stop are offered. "Run task" always starts a fresh run and drops the old conversation.
+only Skip, Stop and Continue are offered. "Run task" always starts a fresh run and drops the old conversation.
+
+## Continuing a card
+
+The board keeps a card's last conversation after its run has ended, so an Operator can let it go on at any time,
+with or without guidance: when it is done (also after a merge), failed, stopped, interrupted, or out of tries or
+calls. This is `POST /api/tasks/:id/continue` with `{ "text": "…" }`, where the text is optional.
+
+- The agent gets the earlier conversation, then the guidance. Without any it is told to go on, or, if it had not
+  replied yet, sent the same messages again.
+- A card with files goes on with the changes on its branch. If all were merged, it starts from the files as they
+  are now. It may have to wait for its files, as other cards could take them meanwhile.
+- A continued card is no longer `Done`. Cards that depend on it and have not been queued wait for it again. Its
+  earlier result is replaced.
+- The tries, and unless a parent waits for it the calls, are counted anew, since a person decided to go on.
+- **Not possible:** after "Discard changes", which would bring them back; after a new "Run task"; on archived
+  cards; and on cards whose last run was before this was added.
+- What an agent with tools read or searched is not kept, only its last reply and its changes. It looks again.
 
 ## Contract changes
 
@@ -51,7 +68,8 @@ fn checkpoint(&self, id: TaskId) -> Result<Option<Checkpoint>, KanbanError>;
 
 - `ask` is atomic; on a board without support it only blocks the task.
 - `answer` must name the open question. A stale or second answer is refused and changes nothing.
-- A fresh run request, or any manual move of the task, closes the question and drops the checkpoint.
+- A fresh run request, or any manual move of the task, closes the question and drops the checkpoint. The
+  conversation itself is kept apart since 0.6.0, for `continue_run`; only a fresh run drops that.
 - The pipeline gets an explicit choice: ask now through `HumanEscalation` (demo, terminal), or save
   the question (`serve`).
 - The `HumanEscalation` contract does not change.
@@ -80,6 +98,7 @@ or no tries are left.
   the LLM provider, which may be a third party. An agent could ask for a password; the answer box
   must say not to give one.
 - Skip marks the task `Done`, so tasks that depend on it can start. Operators can already do that.
-- If the runtime dies during a resumed run, that conversation is dropped and the task is blocked as
-  "interrupted". The answer is still in the history.
+- If the runtime dies during a run, the task is blocked as "interrupted". It can be continued.
+- Conversations of finished cards stay in the board's database until the card is run anew. They are not served by
+  the API.
 - Nobody is notified. The question waits on the board until someone looks.

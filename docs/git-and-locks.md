@@ -88,7 +88,8 @@ try out `wyrtloom/main`, use `git switch --detach wyrtloom/main`.
   would otherwise never get its turn.
 - Locks are taken in the transaction that claims the card, so two workers cannot both get them.
 - A card with an open question, or waiting for its parts, keeps its locks, as it can go on. One that was
-  stopped, failed or interrupted gives them up: running it again starts over from `wyrtloom/main`.
+  stopped, failed or interrupted gives them up. Running it again starts over from `wyrtloom/main`; continuing it takes them again and
+  goes on with its branch. If another card changed the same lines meanwhile, the merge is refused as a conflict.
 - Parts queue only among themselves. A card outside waits for their parent, so waiting for that card
   in turn would never end.
 - Reading takes no lock. All contents come from one commit, so a card never sees half a change.

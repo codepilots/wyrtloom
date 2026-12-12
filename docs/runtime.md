@@ -29,7 +29,7 @@ Only tasks with a request are run. A task that merely sits in `Ready` is left al
 runtime on an existing board never spends money by itself.
 
 A blocked task stays `Blocked` with the agent's question. An answer continues the conversation
-([blocked-agent-replies.md](blocked-agent-replies.md)); requesting a run starts over.
+([blocked-agent-replies.md](blocked-agent-replies.md)); requesting a run starts over, and any run that has ended can be continued.
 
 ## What the model replied
 
