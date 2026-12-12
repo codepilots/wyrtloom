@@ -58,8 +58,8 @@ The contract ids and their v0.1 floor versions come from
 ## 1. `KanbanBoard` — `wyrtloom.kanban`
 
 - **Contract id / version:** `wyrtloom.kanban` — floor `0.1.0`; `plugin-kanban-sqlite`
-  **declares `0.4.0`** (`0.2.0` added the defaulted `list`; `0.3.0` run requests and stored
-  results; `0.4.0` questions and answers).
+  **declares `0.5.0`** (`0.2.0` added the defaulted `list`; `0.3.0` run requests and stored
+  results; `0.4.0` questions and answers; `0.5.0` delegation and waiting runs).
 - **Source:** `kanban.rs`
 - **Implemented by:** `plugin-kanban-sqlite`
 
@@ -113,6 +113,21 @@ pub trait KanbanBoard: Send + Sync {
         -> Result<(), KanbanError>;
     /// The conversation an answered task resumes.
     fn checkpoint(&self, id: TaskId) -> Result<Option<Checkpoint>, KanbanError>;
+
+    // Contract v0.5.0, all defaulted. See delegation.md.
+
+    /// Run the task once its dependencies are done.
+    fn run_when_ready(&self, id: TaskId, actor: ActorId, prompt: Option<String>)
+        -> Result<(), KanbanError>;
+    /// Levels below the card a person started. `None`: this board cannot delegate.
+    fn depth(&self, id: TaskId) -> Result<Option<u32>, KanbanError>;
+    /// Create the parts of a running card and leave it waiting for them.
+    fn delegate(&self, id: TaskId, actor: ActorId, plan: Plan, checkpoint: Checkpoint)
+        -> Result<Vec<TaskId>, KanbanError>;
+    /// Count one LLM call against the starting card, or refuse.
+    fn charge_call(&self, id: TaskId, limit: u32) -> Result<(), KanbanError>;
+    /// Take back a run that has not started, or stop a waiting card and all below it.
+    fn cancel(&self, id: TaskId, actor: ActorId) -> Result<(), KanbanError>;
 }
 ```
 

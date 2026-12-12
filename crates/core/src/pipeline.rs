@@ -17,7 +17,8 @@ use std::sync::Arc;
 
 use crate::escalation::{ActionOption, Escalation, HumanEscalation, HumanResponse};
 use crate::kanban::{
-    BlockReason, BlockedBy, Checkpoint, KanbanBoard, NewTask, Question, TaskState, MAX_ANSWER_BYTES,
+    BlockReason, BlockedBy, Checkpoint, KanbanBoard, KanbanError, Limits, NewTask, Part, Plan,
+    Question, TaskState, MAX_ANSWER_BYTES,
 };
 use crate::logger::{CallLog, CallLogger, CallOutcome};
 use crate::profile::TaskProfile;
@@ -34,6 +35,18 @@ pub struct Pipeline {
     pub escalation: EscalationMode,
     pub profile:    TaskProfile,
     pub agent_id:   ActorId,
+    /// Whether and how far agents may split their cards. `None`: never.
+    pub delegation: Option<Delegation>,
+}
+
+/// See `docs/delegation.md`.
+#[derive(Debug, Clone, Copy)]
+pub struct Delegation {
+    /// Create the cards at once, without asking a person.
+    pub auto: bool,
+    pub limits: Limits,
+    /// LLM calls by a starting card and everything below it.
+    pub max_calls: u32,
 }
 
 #[derive(Debug)]
@@ -57,22 +70,31 @@ struct LlmResponse {
     status: String,
     result: Option<String>,
     reason: Option<String>,
+    tasks: Option<Vec<Part>>,
 }
 
-/// Parse the LLM's structured JSON output.
-/// Returns Ok((is_blocked, content)) or Err(parse_error_description).
+/// What the agent answered.
+#[derive(Debug, PartialEq)]
+enum Reply {
+    Done(String),
+    Blocked(String),
+    Delegate(Vec<Part>),
+}
+
+/// Parse the LLM's structured JSON output, or say what is wrong with it.
 ///
 /// Scans forward through all '{' positions so that prose containing braces
 /// (e.g. "involves {retry logic}") before the actual JSON object does not
 /// cause a false parse failure.
-fn parse_llm_output(text: &str) -> Result<(bool, String), String> {
+fn parse_llm_output(text: &str) -> Result<Reply, String> {
     let mut search = text;
     while let Some(offset) = search.find('{') {
         let candidate = &search[offset..];
         if let Ok(resp) = serde_json::from_str::<LlmResponse>(candidate) {
             return match resp.status.to_lowercase().as_str() {
-                "done"    => Ok((false, resp.result.unwrap_or_default())),
-                "blocked" => Ok((true,  resp.reason.unwrap_or_default())),
+                "done"    => Ok(Reply::Done(resp.result.unwrap_or_default())),
+                "blocked" => Ok(Reply::Blocked(resp.reason.unwrap_or_default())),
+                "delegate" => Ok(Reply::Delegate(resp.tasks.unwrap_or_default())),
                 other     => Err(format!("unknown status field: '{}'", other)),
             };
         }
@@ -91,6 +113,14 @@ struct Blocked {
 enum Decision {
     Finished(PipelineOutcome),
     Retry { guidance: Option<String> },
+    /// Carry out the plan that was shown.
+    Approve,
+}
+
+/// What a finished attempt asks for, other than an answer from a person.
+enum Attempt {
+    Done(String),
+    Split { parts: Vec<Part>, raw: String },
 }
 
 /// What to do when the agent is blocked.
@@ -113,6 +143,27 @@ fn displayable(text: &str) -> String {
         out.push(c);
     }
     out
+}
+
+/// Model text without control characters, or the marks that reorder text on
+/// screen. What a person approves must be what is sent, so this runs before both.
+fn plain(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .filter(|c| !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+        .collect()
+}
+
+/// What an agent that may split its card is told, after the system prompt.
+fn delegation_prompt(max_parts: u32) -> String {
+    format!(
+        "\nOne more form is allowed, only for a task that is too big for one answer:\n  \
+         {{\"status\":\"delegate\",\"tasks\":[{{\"title\":\"<short title>\",\"prompt\":\"<full instructions>\"}}]}}\n\
+         It splits the task into at most {max_parts} parts. Another agent does each part and sees only \
+         that part's prompt, so every prompt must be complete in itself. Parts cannot use each \
+         other's results. You are sent all the results and then go on with the task. \
+         Never delegate what you can answer yourself."
+    )
 }
 
 impl Pipeline {
@@ -207,12 +258,45 @@ impl Pipeline {
                 return self.record_blocked(task_id, reason.into());
             }
         };
+        // A board that cannot delegate has no depth, and its agents are not told of it.
+        let may_split = self.delegation.filter(|d| {
+            matches!(self.kanban.depth(task_id), Ok(Some(depth)) if depth < d.limits.max_depth)
+        });
+        let mut system_prompt = self.profile.system_prompt.clone();
+        if let Some(d) = may_split {
+            system_prompt.push_str(&delegation_prompt(d.limits.max_parts));
+        }
         loop {
-            let mut messages = vec![Message::system(&self.profile.system_prompt)];
+            if let Some(d) = self.delegation {
+                // Counted before it is made, so that a crash gives nothing back.
+                if let Err(e) = self.kanban.charge_call(task_id, d.max_calls) {
+                    return self.record_blocked(task_id, e.to_string());
+                }
+            }
+            let mut messages = vec![Message::system(&system_prompt)];
             messages.extend(run.turns.iter().cloned());
             run.attempts += 1;
-            let reason = match self.attempt(task_id, &messages) {
-                Ok(result) => return self.finish(task_id, "completed", result),
+            let mut proposed = None;
+            let mut reason = match self.attempt(task_id, &messages) {
+                Ok(Attempt::Done(result)) => return self.finish(task_id, "completed", result),
+                Ok(Attempt::Split { parts, raw }) => {
+                    run.reply = Some(raw);
+                    match may_split {
+                        Some(d) => {
+                            let parts: Vec<Part> = parts
+                                .iter()
+                                .map(|p| Part {
+                                    title: plain(&p.title).replace(['\n', '\t'], " "),
+                                    prompt: plain(&p.prompt),
+                                })
+                                .collect();
+                            let n = parts.len();
+                            proposed = Some((d.auto, Plan { parts, limits: d.limits }));
+                            format!("The agent proposes to split this card into {n} parts.")
+                        }
+                        None => "the agent tried to split this card, which is not allowed here".into(),
+                    }
+                }
                 Err(Blocked { reason, reply }) => {
                     run.reply = reply;
                     reason
@@ -222,12 +306,44 @@ impl Pipeline {
                 eprintln!("[wyrtloom] agent blocked: {}", reason);
             }
             let can_retry = run.attempts < MAX_ATTEMPTS;
+            let mut plan = None;
+            if let Some((auto, p)) = proposed {
+                // A plan that breaks the limits is a failed attempt, like any unusable reply.
+                let refused = if auto {
+                    match self.split(task_id, p, &run) {
+                        Ok(outcome) => return outcome,
+                        Err(why) => Some(why),
+                    }
+                } else if let (EscalationMode::Save, Ok(())) = (&self.escalation, p.check()) {
+                    let question = self.question(&reason, can_retry, Some(p));
+                    match self.kanban.ask(task_id, self.agent_id.clone(), question, run.clone()) {
+                        Ok(()) => {
+                            eprintln!("[wyrtloom] task {} proposes a split", task_id);
+                            return PipelineOutcome::Blocked { task_id, reason };
+                        }
+                        Err(e) => Some(e.to_string()),
+                    }
+                } else {
+                    let refused = p.check().err().map(|e| e.to_string());
+                    plan = Some(p).filter(|_| refused.is_none());
+                    refused
+                };
+                reason = refused.unwrap_or(reason);
+            }
             let escalation = match &self.escalation {
                 EscalationMode::Ask(escalation) => escalation,
                 EscalationMode::Save => return self.save_question(task_id, reason, can_retry, run),
             };
-            match self.handle_blocked(escalation.as_ref(), task_id, title, reason, can_retry) {
+            match self.handle_blocked(escalation.as_ref(), task_id, title, reason, can_retry, plan.as_ref()) {
                 Decision::Finished(outcome) => return outcome,
+                Decision::Approve => {
+                    let refused = match plan.map(|p| self.split(task_id, p, &run)) {
+                        Some(Ok(outcome)) => return outcome,
+                        Some(Err(why)) => why,
+                        None => "there is no split to approve".into(),
+                    };
+                    return self.record_blocked(task_id, refused);
+                }
                 Decision::Retry { guidance: Some(text) } => run.add_guidance(&text),
                 Decision::Retry { guidance: None } => {}
             }
@@ -235,9 +351,32 @@ impl Pipeline {
         }
     }
 
+    /// Create the parts and leave the card waiting for them, or say why not.
+    fn split(&self, task_id: TaskId, plan: Plan, run: &Checkpoint) -> Result<PipelineOutcome, String> {
+        match self.kanban.delegate(task_id, self.agent_id.clone(), plan, run.clone()) {
+            Ok(parts) => {
+                eprintln!("[wyrtloom] task {} split into {} cards", task_id, parts.len());
+                let reason = format!("waiting for {} cards", parts.len());
+                Ok(PipelineOutcome::Blocked { task_id, reason })
+            }
+            Err(e @ KanbanError::PlanRefused(_)) => Err(e.to_string()),
+            Err(e) => Ok(self.record_blocked(task_id, format!("could not split the card: {e}"))),
+        }
+    }
+
+    fn question(&self, reason: &str, can_retry: bool, plan: Option<Plan>) -> Question {
+        Question {
+            id: uuid::Uuid::new_v4(),
+            reason: reason.to_string(),
+            can_retry,
+            asked_at: Timestamp::now(),
+            plan,
+        }
+    }
+
     /// One LLM call: execute and verify. Every call is logged, so retries are
     /// accounted for.
-    fn attempt(&self, task_id: TaskId, messages: &[Message]) -> Result<String, Blocked> {
+    fn attempt(&self, task_id: TaskId, messages: &[Message]) -> Result<Attempt, Blocked> {
         let req = GenerationRequest {
             messages: messages.to_vec(),
             max_output_tokens: self.profile.max_output_tokens,
@@ -270,8 +409,9 @@ impl Pipeline {
 
         // ── verify: parse structured JSON output (finding 008) ────────────────
         match parse_llm_output(&raw) {
-            Ok((false, result)) => Ok(result),
-            Ok((true, reason)) => Err(Blocked { reason, reply: Some(raw) }),
+            Ok(Reply::Done(result)) => Ok(Attempt::Done(result)),
+            Ok(Reply::Delegate(parts)) => Ok(Attempt::Split { parts, raw }),
+            Ok(Reply::Blocked(reason)) => Err(Blocked { reason, reply: Some(raw) }),
             Err(parse_err) => {
                 if debug_enabled() {
                     eprintln!("[wyrtloom] could not parse LLM output: {}", parse_err);
@@ -307,12 +447,7 @@ impl Pipeline {
         run: Checkpoint,
     ) -> PipelineOutcome {
         let reason = displayable(&reason);
-        let question = Question {
-            id: uuid::Uuid::new_v4(),
-            reason: reason.clone(),
-            can_retry,
-            asked_at: Timestamp::now(),
-        };
+        let question = self.question(&reason, can_retry, None);
         if let Err(e) = self.kanban.ask(task_id, self.agent_id.clone(), question, run) {
             eprintln!("[wyrtloom] could not save the question: {}", e);
             return self.record_blocked(task_id, reason);
@@ -331,11 +466,22 @@ impl Pipeline {
         title: &str,
         reason: String,
         can_retry: bool,
+        plan: Option<&Plan>,
     ) -> Decision {
         // Sanitize reason before displaying to human (finding 007 carried through).
-        let safe_reason = displayable(&reason);
+        let mut safe_reason = displayable(&reason);
 
         let mut options = vec![];
+        if let Some(plan) = plan {
+            for (i, part) in plan.parts.iter().enumerate() {
+                safe_reason.push_str(&format!("\n\n{}. {}\n{}", i + 1, part.title, part.prompt));
+            }
+            options.push(ActionOption {
+                id: "approve".into(),
+                label: "Approve".into(),
+                description: Some("Create these cards and run them".into()),
+            });
+        }
         if can_retry {
             options.push(ActionOption {
                 id: "retry".into(),
@@ -367,6 +513,9 @@ impl Pipeline {
         Decision::Finished(match escalation.escalate(question) {
             Ok(HumanResponse::Chose(ref id)) if id == "retry" && can_retry => {
                 return Decision::Retry { guidance: None }
+            }
+            Ok(HumanResponse::Chose(ref id)) if id == "approve" && plan.is_some() => {
+                return Decision::Approve
             }
             Ok(HumanResponse::FreeText(ref text)) if can_retry && !text.trim().is_empty() => {
                 return Decision::Retry { guidance: Some(text.trim().to_string()) }

@@ -122,7 +122,7 @@ struct Builtin {
 static CATALOG: &[Builtin] = &[
     Builtin {
         name: "plugin-kanban-sqlite",
-        version: (0, 4, 0),
+        version: (0, 5, 0),
         class: PluginClass::Unsafe,
         has_settings: false,
         needs: |w, _| db_needs(&w.kanban_db),
@@ -534,8 +534,8 @@ mod tests {
 
     #[test]
     fn misdescribing_a_plugin_is_refused() {
-        let version = edited("version      = \"0.4.0\"", "version = \"0.3.0\"");
-        assert_refused(&version, &in_memory(&version), "version must be 0.4.0");
+        let version = edited("version      = \"0.5.0\"", "version = \"0.4.0\"");
+        assert_refused(&version, &in_memory(&version), "version must be 0.5.0");
 
         // "safe" skips the capability gate, so this is the lie that matters.
         let class = edited(

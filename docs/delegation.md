@@ -1,6 +1,6 @@
 # Delegation: cards that create cards
 
-**Status: design, not built.** Extends [blocked-agent-replies.md](blocked-agent-replies.md) and
+**Status: built** (2026-12-12). Extends [blocked-agent-replies.md](blocked-agent-replies.md) and
 follows Appendix C of the `Specification`: agents coordinate through the board, depth is limited,
 and as much as possible is done by code and not by a model.
 
@@ -76,6 +76,13 @@ max_calls = 30          # LLM calls by that card and everything below it
 - Titles are limited to 200 bytes and prompts to 8 KiB. Results are cut to 4 KiB each for the
   parent, with a note saying so. The card keeps the whole result.
 
+## Running a card when others are done
+
+A separate, smaller feature that uses the same step: when a card is done, the board looks for what
+may go on. A run requested with `run_when_ready` waits until every card in `depends_on` is done and
+is then queued, once, in the name of the person who asked. Moving the card by hand or cancelling
+ends the wait. It is never on by default.
+
 ## Contract changes
 
 `wyrtloom.kanban` 0.5.0, with defaults so that other boards still compile:
@@ -97,6 +104,10 @@ fn delegate(&self, id: TaskId, actor: ActorId, plan: Plan, checkpoint: Checkpoin
 fn charge_call(&self, id: TaskId, limit: u32) -> Result<(), KanbanError>;
 /// Cancel a waiting card and everything below it.
 fn cancel(&self, id: TaskId, actor: ActorId) -> Result<(), KanbanError>;
+/// Levels below the card a person started; `None` if the board cannot delegate.
+fn depth(&self, id: TaskId) -> Result<Option<u32>, KanbanError>;
+/// Request a run once the dependencies are done.
+fn run_when_ready(&self, id: TaskId, actor: ActorId, prompt: Option<String>) -> Result<(), KanbanError>;
 ```
 
 - `answer` accepts `Chose("approve")` only for a question with a plan, and creates the children in
@@ -104,6 +115,9 @@ fn cancel(&self, id: TaskId, actor: ActorId) -> Result<(), KanbanError>;
 - `limits` is set by the host from its config and saved with the plan, never taken from the model.
 - Each split has an id, kept on the parent and its children. A child of an earlier, cancelled
   split can therefore not resume the parent.
+- `ask` refuses a plan that breaks the limits, so a person is never shown one that cannot be approved.
+- `cancel` also takes back a run that is queued or waits for dependencies.
+- A part whose split was cancelled can be run again by a person. It is then a starting card.
 - A board without support refuses to delegate, and the agent is not offered it.
 
 HTTP: `POST /api/tasks/:id/answer` takes the action `approve`, and `POST /api/tasks/:id/cancel` is
@@ -145,11 +159,7 @@ Cards still run one at a time: this splits work up and does not speed it up. Run
 needs the locks and Git branches of Appendix C first, or two agents could edit the same file. The
 orchestrator that revives stalled cards, and a choice of model or profile per card, are also left out.
 
-## Building it
-
-1. Core and SQLite board: types, the three calls, resuming a parent, migration.
-2. Pipeline and config: the reply, the limits, `[delegation]`. Usable from the API after this.
-3. Dashboard API, then the web page.
+## Tests
 
 Tests that matter most: a tree stops at each limit; a crash at every step leaves a consistent board;
 a cancelled split never resumes its parent; two approvals create one set of cards; a question card

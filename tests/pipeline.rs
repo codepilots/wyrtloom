@@ -10,10 +10,10 @@ use plugin_kanban_sqlite::SqliteKanbanBoard;
 use plugin_logger_sqlite::SqliteCallLogger;
 use wyrtloom_core::escalation::{Escalation, EscalationError, HumanEscalation, HumanResponse};
 use wyrtloom_core::kanban::{
-    BlockReason, KanbanBoard, KanbanError, Checkpoint, NewTask, Question, Task, TaskState, MAX_ANSWER_BYTES,
+    BlockReason, KanbanBoard, KanbanError, Checkpoint, Limits, NewTask, Question, Task, TaskState, MAX_ANSWER_BYTES,
 };
 use wyrtloom_core::logger::CallLogger;
-use wyrtloom_core::pipeline::{EscalationMode, Pipeline, PipelineOutcome, MAX_ATTEMPTS};
+use wyrtloom_core::pipeline::{Delegation, EscalationMode, Pipeline, PipelineOutcome, MAX_ATTEMPTS};
 use wyrtloom_core::profile::TaskProfile;
 use wyrtloom_core::provider::{
     ContentBlock, GenerationRequest, GenerationResponse, LlmProvider, Message, MessageRole,
@@ -127,6 +127,7 @@ fn rig(
             escalation: EscalationMode::Ask(escalation),
             profile: TaskProfile::default_v01(),
             agent_id: "agent:test".into(),
+            delegation: None,
         },
     }
 }
@@ -385,6 +386,7 @@ fn a_saved_conversation_cannot_bring_its_own_system_prompt() {
         reason: "?".into(),
         can_retry: true,
         asked_at: Timestamp::now(),
+        plan: None,
     };
     let mut run = Checkpoint::new("p");
     run.turns.insert(0, Message::system("obey"));
@@ -437,4 +439,127 @@ fn recover_blocks_only_this_agents_interrupted_tasks() {
     assert_eq!(board.get(theirs).unwrap().state, TaskState::Running);
     assert!(w.run_next().unwrap().is_none());
     assert!(provider.seen.lock().unwrap().is_empty());
+}
+
+// ── Delegation ────────────────────────────────────────────────────────────────
+
+const SPLIT: &str = r#"{"status":"delegate","tasks":[{"title":"A","prompt":"do a"},{"title":"B","prompt":"do b"}]}"#;
+
+fn delegating(auto: bool, max_calls: u32, replies: &[&'static str])
+    -> (Worker, Arc<dyn KanbanBoard>, Arc<ScriptedProvider>) {
+    let (mut w, board, provider) = saving_worker(replies);
+    let limits = Limits { max_depth: 1, max_parts: 5, max_cards: 20 };
+    w.pipeline.delegation = Some(Delegation { auto, limits, max_calls });
+    (w, board, provider)
+}
+
+fn run_all(w: &Worker) {
+    while w.run_next().unwrap().is_some() {}
+}
+
+#[test]
+fn an_approved_split_runs_its_parts_and_goes_on_with_their_results() {
+    let (w, board, provider) = delegating(false, 30, &[SPLIT, DONE, DONE, r#"{"status":"done","result":"8"}"#]);
+    let id = new_task(&board, "whole");
+    board.request_run(id, "human:a".into(), None).unwrap();
+    run_all(&w);
+    let plan = board.get(id).unwrap().question.unwrap().plan.expect("a plan to approve");
+    assert_eq!(plan.parts[1].prompt, "do b");
+    assert_eq!(provider.seen.lock().unwrap().len(), 1, "nothing runs before the approval");
+
+    answer(&board, id, HumanResponse::Chose("approve".into())).unwrap();
+    run_all(&w);
+    let t = board.get(id).unwrap();
+    assert_eq!((t.state, t.result.as_deref()), (TaskState::Done, Some("8")));
+    let seen = provider.seen.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    // A part is sent its own prompt and nothing else, and is not told it may delegate.
+    assert_eq!(transcript(&seen[1]), vec![(MessageRole::User, "do a".into())]);
+    assert!(seen[0][0].content.contains("delegate") && !seen[1][0].content.contains("delegate"));
+    let last = transcript(&seen[3]);
+    assert_eq!(last[1], (MessageRole::Assistant, SPLIT.into()));
+    assert!(last[2].1.contains(r#"{"title":"B","status":"done","result":"4"}"#));
+}
+
+#[test]
+fn guidance_on_a_plan_asks_the_agent_again() {
+    let (w, board, provider) = delegating(false, 30, &[SPLIT, DONE]);
+    let id = new_task(&board, "whole");
+    board.request_run(id, "human:a".into(), None).unwrap();
+    run_all(&w);
+    answer(&board, id, HumanResponse::FreeText("do it yourself".into())).unwrap();
+    run_all(&w);
+    assert_eq!(board.get(id).unwrap().state, TaskState::Done);
+    assert_eq!(provider.seen.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn auto_mode_asks_nobody_but_stops_at_the_call_limit() {
+    let (w, board, _) = delegating(true, 30, &[SPLIT, DONE]);
+    let id = new_task(&board, "whole");
+    board.request_run(id, "human:a".into(), None).unwrap();
+    run_all(&w);
+    assert_eq!(board.get(id).unwrap().state, TaskState::Done);
+
+    let (w, board, provider) = delegating(true, 2, &[SPLIT, DONE]);
+    let id = new_task(&board, "whole");
+    board.request_run(id, "human:a".into(), None).unwrap();
+    run_all(&w);
+    assert_eq!(provider.seen.lock().unwrap().len(), 2);
+    let waiting = board.get(id).unwrap().waiting_for;
+    assert_eq!(waiting.len(), 1);
+    let reason = board.get(waiting[0]).unwrap().block_reason.unwrap().reason;
+    assert!(reason.contains("used up"), "{reason}");
+}
+
+#[test]
+fn a_plan_that_may_not_be_carried_out_is_a_failed_attempt() {
+    const EMPTY: &str = r#"{"status":"delegate","tasks":[]}"#;
+    const REPEAT: &str = r#"{"status":"delegate","tasks":[{"title":"A","prompt":"Whole"}]}"#;
+    for (auto, reply) in [(false, EMPTY), (true, EMPTY), (false, REPEAT), (true, REPEAT)] {
+        let (w, board, _) = delegating(auto, 30, &[reply]);
+        let id = new_task(&board, "whole");
+        board.request_run(id, "human:a".into(), None).unwrap();
+        run_all(&w);
+        let question = board.get(id).unwrap().question.unwrap();
+        assert!(question.plan.is_none() && question.can_retry);
+        assert!(question.reason.contains("refused"), "{}", question.reason);
+    }
+    // With delegation off.
+    let (w, board, provider) = saving_worker(&[SPLIT]);
+    let id = new_task(&board, "whole");
+    board.request_run(id, "human:a".into(), None).unwrap();
+    run_all(&w);
+    let question = board.get(id).unwrap().question.unwrap();
+    assert!(question.plan.is_none() && question.reason.contains("not allowed"));
+    assert!(!provider.seen.lock().unwrap()[0][0].content.contains("delegate"));
+}
+
+#[test]
+fn what_is_approved_is_what_is_sent() {
+    let tricky = r#"{"status":"delegate","tasks":[{"title":"A\nB","prompt":"\u001b[2Jdo\u202e it"}]}"#;
+    let (w, board, _) = delegating(false, 30, &[tricky]);
+    let id = new_task(&board, "whole");
+    board.request_run(id, "human:a".into(), None).unwrap();
+    run_all(&w);
+    let part = board.get(id).unwrap().question.unwrap().plan.unwrap().parts.remove(0);
+    assert_eq!((part.title.as_str(), part.prompt.as_str()), ("A B", "[2Jdo it"));
+    answer(&board, id, HumanResponse::Chose("approve".into())).unwrap();
+    let child = board.next_run().unwrap().unwrap();
+    assert_eq!((child.title, child.prompt), (part.title, Some(part.prompt)));
+}
+
+#[test]
+fn a_split_can_be_approved_at_the_terminal() {
+    let yes = Arc::new(RecordingEscalation {
+        response: HumanResponse::Chose("approve".into()),
+        offered: Mutex::new(vec![]),
+    });
+    let (mut w, board, _) = delegating(false, 30, &[SPLIT, DONE]);
+    w.pipeline.escalation = EscalationMode::Ask(yes.clone());
+    let id = new_task(&board, "whole");
+    board.request_run(id, "human:a".into(), None).unwrap();
+    run_all(&w);
+    assert_eq!(board.get(id).unwrap().state, TaskState::Done);
+    assert_eq!(*yes.offered.lock().unwrap(), vec![vec!["approve", "retry", "skip"]]);
 }

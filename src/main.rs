@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use plugins::{Mode, Plugins, Wiring};
 use wyrtloom_core::frontend::{CoreHandles, ReadOnlyLog};
-use wyrtloom_core::pipeline::{EscalationMode, Pipeline, PipelineOutcome};
+use wyrtloom_config::{DelegationMode, DelegationSection};
+use wyrtloom_core::kanban::Limits;
+use wyrtloom_core::pipeline::{Delegation, EscalationMode, Pipeline, PipelineOutcome};
 use wyrtloom_core::profile::TaskProfile;
 use wyrtloom_core::sandbox::{ResourceLimits, SafeModule};
 use wyrtloom_core::worker::Worker;
@@ -57,13 +59,46 @@ fn main() -> anyhow::Result<()> {
 
     match mode {
         Mode::Demo => demo(plugins, profile),
-        Mode::Serve => serve(plugins, profile, wiring),
+        Mode::Serve => serve(plugins, profile, wiring, delegation(&cfg.delegation)),
     }
+}
+
+/// The smallest output budget in which an agent can write down a whole plan.
+const DELEGATION_OUTPUT_TOKENS: u32 = 2048;
+
+fn delegation(cfg: &DelegationSection) -> Option<Delegation> {
+    let auto = match cfg.mode {
+        DelegationMode::Off => return None,
+        DelegationMode::Approve => false,
+        DelegationMode::Auto => true,
+    };
+    Some(Delegation {
+        auto,
+        limits: Limits {
+            max_depth: cfg.max_depth,
+            max_parts: cfg.max_parts,
+            max_cards: cfg.max_cards,
+        },
+        max_calls: cfg.max_calls,
+    })
 }
 
 /// Run requested tasks, and the frontend if there is one, until either stops.
 /// Neither should, so returning at all is an error.
-fn serve(plugins: Plugins, profile: TaskProfile, wiring: Wiring) -> anyhow::Result<()> {
+fn serve(
+    plugins: Plugins,
+    mut profile: TaskProfile,
+    wiring: Wiring,
+    delegation: Option<Delegation>,
+) -> anyhow::Result<()> {
+    match delegation {
+        None => println!("[boot] agents may not split their cards"),
+        Some(d) => {
+            let how = if d.auto { "without asking" } else { "once an Operator approves" };
+            println!("[boot] agents may split their cards {how}");
+            profile.max_output_tokens = profile.max_output_tokens.max(DELEGATION_OUTPUT_TOKENS);
+        }
+    }
     // Keep the single-worker lock until the process ends.
     let _lock = plugins.lock;
     let core = CoreHandles {
@@ -85,6 +120,7 @@ fn serve(plugins: Plugins, profile: TaskProfile, wiring: Wiring) -> anyhow::Resu
             profile,
             // Distinct from the demo's id, so recovery never touches its tasks.
             agent_id: "agent:wyrtloom-worker".into(),
+            delegation,
         },
         poll: Duration::from_millis(500),
     };
@@ -160,6 +196,7 @@ fn demo(plugins: Plugins, profile: TaskProfile) -> anyhow::Result<()> {
         escalation: EscalationMode::Ask(plugins.escalation),
         profile,
         agent_id:   "agent:wyrtloom-v01".into(),
+        delegation: None,
     };
 
     let prompt = r#"What is 2 + 2? Answer with {"status":"done","result":"4"}"#;

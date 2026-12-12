@@ -28,6 +28,16 @@ model    = "llama3.2:3b"
 kanban_db = "kanban.db"
 logger_db = "logger.db"
 
+[delegation]
+# Whether an agent may split its card into cards of their own. "approve": an
+# Operator approves every split. "auto": nobody is asked, so do not combine it
+# with a provider that can run commands. "off": never. See docs/delegation.md.
+mode      = "approve"
+max_depth = 3    # levels below the card a person started
+max_parts = 5    # cards in one split
+max_cards = 20   # cards created below one starting card
+max_calls = 30   # LLM calls by that card and everything below it
+
 # ── Plugins ─────────────────────────────────────────────────────────────────
 # The host loads exactly the plugins enabled here, from those compiled into it.
 # Each entry restates what the plugin is and may do; boot stops if that does not
@@ -37,9 +47,9 @@ logger_db = "logger.db"
 
 [[plugin]]
 name         = "plugin-kanban-sqlite"
-version      = "0.4.0"
+version      = "0.5.0"
 class        = "unsafe"
-implements   = [{ contract = "wyrtloom.kanban", version = "0.4.0" }]
+implements   = [{ contract = "wyrtloom.kanban", version = "0.5.0" }]
 capabilities = [{ kind = "file_write", target = "." }]
 
 # Exactly one provider may be enabled. To use Nous instead of Ollama:

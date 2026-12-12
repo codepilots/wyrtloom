@@ -2,6 +2,23 @@
 
 ---
 
+## Cards that create cards (2026-12-12)
+
+- **An agent can propose to split its card.** An Operator approves the split, the parts run as cards
+  of their own, and the parent goes on with their results. Design and security review:
+  `docs/delegation.md`.
+- **`[delegation]` in `wyrtloom.toml`** sets the mode (`off`, `approve`, `auto`) and limits on depth,
+  parts, cards and LLM calls. Without the section, `approve` and the default limits apply.
+- **Run when ready**: a card can wait for its dependencies and then run by itself.
+- **Cancel** a run that has not started, or a waiting card with everything below it.
+- **Board contract 0.5.0**. Existing databases migrate in place.
+- Under `serve`, answers may be up to 2048 tokens (was 512), so that a plan fits.
+- **Fix:** archiving a finished card no longer blocks the cards that depend on it.
+
+**Behaviour change:** a custom config must say version `0.5.0` for `plugin-kanban-sqlite`.
+
+---
+
 ## Hermes Agent as a provider (2026-12-12)
 
 - **`wyrtloom-provider-hermes` is in the plugin catalog**, so tasks can be done by a local Hermes
