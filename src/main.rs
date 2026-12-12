@@ -7,15 +7,20 @@ use plugins::{Mode, Plugins, Wiring};
 use wyrtloom_core::frontend::{CoreHandles, ReadOnlyLog};
 use wyrtloom_config::{Config, DelegationMode, DelegationSection};
 use wyrtloom_core::kanban::Limits;
+use wyrtloom_core::check::Checks;
 use wyrtloom_core::pipeline::{Delegation, EscalationMode, Pipeline, PipelineOutcome};
 use wyrtloom_core::profile::TaskProfile;
+use wyrtloom_core::report::Recorder;
 use wyrtloom_core::sandbox::{ResourceLimits, SafeModule};
+use wyrtloom_core::security::{SecurityModule, SecurityPolicy};
 use wyrtloom_core::steps::StepLimits;
 use wyrtloom_core::worker::{self, Worker};
+use wyrtloom_core::workspace::Workspace;
 
-const USAGE: &str = "usage: wyrtloom [serve]
+const USAGE: &str = "usage: wyrtloom [serve | prepare PROJECT]
   (no argument)  boot, run one example task and exit
-  serve          run requested tasks, and the dashboard if enabled, until stopped";
+  serve          run requested tasks, and the dashboard if enabled, until stopped
+  prepare        install what the tests of PROJECT need, so that they can be checked";
 
 /// Load and validate the config at `path`.
 fn load_config(path: &str) -> anyhow::Result<wyrtloom_config::Config> {
@@ -31,14 +36,14 @@ fn main() -> anyhow::Result<()> {
     let mode = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => Mode::Demo,
         ["serve"] => Mode::Serve,
+        ["prepare", project] => return prepare(project),
         _ => anyhow::bail!(USAGE),
     };
     println!("🌿 Wyrtloom v0.1 — The Seed");
     println!("================================\n");
 
     // Load the single source of truth: provider, security policy, plugins.
-    let config_path =
-        std::env::var("WYRTLOOM_CONFIG").unwrap_or_else(|_| "wyrtloom.toml".to_string());
+    let config_path = config_path();
     let cfg = load_config(&config_path)?;
     println!("[boot] config: provider={} model={}", cfg.provider.name, cfg.provider.model);
 
@@ -62,6 +67,36 @@ fn main() -> anyhow::Result<()> {
         Mode::Demo => demo(plugins, profile),
         Mode::Serve => serve(plugins, profile, wiring, &cfg),
     }
+}
+
+fn config_path() -> String {
+    std::env::var("WYRTLOOM_CONFIG").unwrap_or_else(|_| "wyrtloom.toml".to_string())
+}
+
+/// Fetch what a project's tests need. It may be done while the server runs.
+fn prepare(project: &str) -> anyhow::Result<()> {
+    let path = config_path();
+    let cfg = load_config(&path)?;
+    let checkers = plugins::checkers(&cfg, &Wiring::from_env(&cfg, path, Mode::Serve))?;
+    anyhow::ensure!(!checkers.is_empty(), "no [[plugin]] that provides wyrtloom.check is enabled");
+    let workspace =
+        wyrtloom_workspace_git::GitWorkspace::open(&cfg.projects).map_err(|e| anyhow::anyhow!(e))?;
+    let copy = std::env::temp_dir().join(format!("wyrtloom-prepare-{}", uuid::Uuid::new_v4()));
+    let prepared = workspace.export_merged(project, &copy).map_err(anyhow::Error::from).and_then(|()| {
+        for checker in &checkers {
+            println!("{}: {}", checker.language(), checker.prepare(project, &copy)?);
+        }
+        Ok(())
+    });
+    let _ = std::fs::remove_dir_all(&copy);
+    prepared
+}
+
+/// Writes results into projects, with a key of its own that is made on first use.
+fn recorder(names: bool) -> anyhow::Result<Recorder> {
+    std::fs::create_dir_all(plugins::CHECK_DATA)?;
+    let key = wyrtloom_dashboard_api::server::load_or_create_key(&format!("{}/stamp.key", plugins::CHECK_DATA))?;
+    Ok(Recorder { security: SecurityModule::with_key(key, SecurityPolicy::deny_all()), names })
 }
 
 /// The smallest output budget in which an agent can write down a whole plan.
@@ -111,7 +146,21 @@ fn serve(
     }
     // Keep the single-worker lock until the process ends.
     let _lock = plugins.lock;
+    let checks = (!plugins.checkers.is_empty()).then(|| {
+        let languages: Vec<_> = plugins.checkers.iter().map(|c| c.language()).collect();
+        println!("[boot] work is checked before it can be merged: {}", languages.join(", "));
+        Arc::new(Checks {
+            checkers: plugins.checkers.clone(),
+            max_minutes: cfg.check.max_minutes,
+            max_faults: cfg.check.max_faults,
+            min_lines: cfg.check.min_lines,
+            send_back: cfg.check.send_back,
+            busy: Default::default(),
+        })
+    });
+    let recorder = checks.as_ref().map(|_| recorder(cfg.check.report_names).map(Arc::new)).transpose()?;
     let core = CoreHandles {
+        recorder,
         board: plugins.kanban.clone(),
         calls: Arc::new(ReadOnlyLog::new(plugins.logger.clone())),
         workspace: plugins.workspace.clone(),
@@ -138,6 +187,7 @@ fn serve(
             delegation,
             workspace: plugins.workspace.clone(),
             steps,
+            checks: checks.clone(),
         },
         poll: Duration::from_millis(500),
     };
@@ -219,6 +269,7 @@ fn demo(plugins: Plugins, profile: TaskProfile) -> anyhow::Result<()> {
         delegation: None,
         workspace: None,
         steps: None,
+        checks: None,
     };
 
     let prompt = r#"What is 2 + 2? Answer with {"status":"done","result":"4"}"#;

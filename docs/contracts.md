@@ -731,6 +731,7 @@ pub trait Frontend: Send + Sync {
 pub struct CoreHandles {
     pub board: Arc<dyn KanbanBoard>,
     pub calls: Arc<dyn CallHistory>,   // read-only
+    pub recorder: Option<Arc<Recorder>>,
     pub workspace: Option<Arc<dyn Workspace>>,
     pub config_path: String,
 }
@@ -774,7 +775,21 @@ Design and security review: [git-and-locks.md](git-and-locks.md).
 
 ---
 
-## 12. Core, not plugins
+## 12. `Checker` — `wyrtloom.check`
+
+Runs and measures the tests of projects in one language. The only contract that several plugins may provide at once. The trait, and what
+the core makes of its answers, are in [checks.md](checks.md#one-plugin-per-language).
+
+- MUST run the project's code only where it can reach nothing, or refuse. There is no unprotected mode.
+- MUST return `CheckError::Impossible` if nothing was measured, also if the sandbox did not start. Never a result.
+- MUST only measure. The core gives the verdict.
+- MUST end soon after `stop` becomes true.
+
+A `Workspace` helps with `export`, `export_merged` and `merge_with`, which by default are refused.
+
+---
+
+## 13. Core, not plugins
 
 These live in core and have no plugin implementation — they are the kernel itself.
 
@@ -824,6 +839,7 @@ pub struct SecurityPolicy {
     pub network_allowlist: Vec<String>,      // exact or dotted-suffix match
     pub allow_shell: bool,                   // deny unless explicitly true
     pub allow_git: bool,
+    pub allow_sandboxed_run: bool,
 }
 impl SecurityPolicy { pub fn permissive() -> Self; pub fn deny_all() -> Self; }
 impl Default for SecurityPolicy { /* deny_all() */ }

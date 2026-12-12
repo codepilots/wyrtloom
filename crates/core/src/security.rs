@@ -68,6 +68,8 @@ pub struct SecurityPolicy {
     pub allow_shell: bool,
     /// Git capability is denied unless explicitly set to true.
     pub allow_git: bool,
+    /// Running a project's code in a sandbox is denied unless explicitly set to true.
+    pub allow_sandboxed_run: bool,
 }
 
 impl SecurityPolicy {
@@ -80,6 +82,7 @@ impl SecurityPolicy {
             network_allowlist: vec!["localhost".into(), "127.0.0.1".into()],
             allow_shell: false,
             allow_git: true,
+            allow_sandboxed_run: false,
         }
     }
 
@@ -91,6 +94,7 @@ impl SecurityPolicy {
             network_allowlist: vec![],
             allow_shell: false,
             allow_git: false,
+            allow_sandboxed_run: false,
         }
     }
 }
@@ -619,6 +623,7 @@ impl SecurityModule {
             }
             Capability::Shell => self.policy.allow_shell,
             Capability::Git   => self.policy.allow_git,
+            Capability::SandboxedRun => self.policy.allow_sandboxed_run,
         }
     }
 

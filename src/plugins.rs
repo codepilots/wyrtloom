@@ -13,6 +13,8 @@ use plugin_logger_sqlite::SqliteCallLogger;
 use plugin_provider_ollama::OllamaProvider;
 use plugin_sandbox_wasmtime::WasmtimeSandbox;
 use wyrtloom_config::{Config, PluginEntry, Project, ProviderSection, Settings};
+use wyrtloom_check_python::PythonChecker;
+use wyrtloom_core::check::Checker;
 use wyrtloom_core::bootstrap::{BootstrappedSystem, Bootstrapper};
 use wyrtloom_core::escalation::HumanEscalation;
 use wyrtloom_core::frontend::Frontend;
@@ -71,6 +73,10 @@ impl Wiring {
     }
 }
 
+/// Where checkers keep what projects need to run their tests, and the key that the
+/// record of checks is stamped with.
+pub const CHECK_DATA: &str = "check-data";
+
 /// The running plugins, by the contract each one provides.
 pub struct Plugins {
     pub kanban: Arc<dyn KanbanBoard>,
@@ -80,6 +86,8 @@ pub struct Plugins {
     pub escalation: Arc<dyn HumanEscalation>,
     /// Present when serving with the plugin enabled, even if there are no projects yet.
     pub workspace: Option<Arc<dyn Workspace>>,
+    /// Empty unless `[check]` is on and this is serving.
+    pub checkers: Vec<Arc<dyn Checker>>,
     /// Whether the provider is an agent that can run commands itself.
     pub runs_commands: bool,
     /// Present when serving with a frontend enabled.
@@ -98,6 +106,8 @@ enum Construct {
     Escalation(fn(&Wiring) -> Result<Arc<dyn HumanEscalation>>),
     Frontend(fn(&Settings) -> Result<Arc<dyn Frontend>>),
     Workspace(fn(&Wiring) -> Result<Arc<dyn Workspace>>),
+    /// The only contract that several plugins may provide, one for each language.
+    Check(fn(&Wiring) -> Result<Arc<dyn Checker>>),
     /// Verified but not constructed: nothing in this host consumes a bus yet.
     Bus,
 }
@@ -112,6 +122,7 @@ impl Construct {
             Construct::Escalation(_) => "wyrtloom.escalation",
             Construct::Frontend(_) => "wyrtloom.frontend",
             Construct::Workspace(_) => "wyrtloom.workspace",
+            Construct::Check(_) => "wyrtloom.check",
             Construct::Bus => "wyrtloom.bus",
         }
     }
@@ -254,6 +265,15 @@ static CATALOG: &[Builtin] = &[
         }),
     },
     Builtin {
+        name: "wyrtloom-check-python",
+        version: (0, 1, 0),
+        class: PluginClass::Unsafe,
+        has_settings: false,
+        // It runs the tests of projects, which agents write, in a sandbox.
+        needs: |_, _| Ok(vec![Capability::SandboxedRun, writes_beside(&format!("{CHECK_DATA}/x"))?]),
+        construct: Construct::Check(|_| Ok(Arc::new(PythonChecker::new(CHECK_DATA)))),
+    },
+    Builtin {
         name: "plugin-bus-tokio",
         version: (0, 1, 0),
         class: PluginClass::Safe,
@@ -316,7 +336,8 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
         let builtin =
             approve(entry, wiring).with_context(|| format!("plugin '{name}' refused"))?;
         let contract = builtin.construct.contract();
-        if let Some(other) = selected.iter().find(|b| b.construct.contract() == contract) {
+        let many = matches!(builtin.construct, Construct::Check(_));
+        if let Some(other) = selected.iter().find(|b| !many && b.construct.contract() == contract) {
             bail!("plugins '{}' and '{name}' both provide {contract}; enable only one", other.name);
         }
         if let Construct::Frontend(f) = &builtin.construct {
@@ -352,6 +373,13 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
         workspace.is_some() || cfg.projects.is_empty(),
         "[[project]] entries need an enabled [[plugin]] that provides wyrtloom.workspace"
     );
+    if cfg.check.enabled {
+        ensure!(
+            selected.iter().any(|b| matches!(b.construct, Construct::Check(_))),
+            "[check] needs an enabled [[plugin]] that provides wyrtloom.check"
+        );
+        ensure!(workspace.is_some(), "[check] needs an enabled [[plugin]] that provides wyrtloom.workspace");
+    }
     // Locks and branches cannot hold an agent that has a terminal of its own.
     let runs_commands = selected.iter().any(|b| {
         matches!(b.construct, Construct::Provider(_))
@@ -386,6 +414,7 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
             .filter(|_| serving)
             .map(|w| start(w, wiring))
             .transpose()?,
+        checkers: if serving && cfg.check.enabled { checkers(cfg, wiring)? } else { vec![] },
         frontend: frontend
             .filter(|_| serving)
             .map(|(name, open, settings)| {
@@ -394,6 +423,23 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
             .transpose()?,
     };
     Ok((sys, plugins))
+}
+
+/// The checkers that `cfg` enables and allows.
+pub fn checkers(cfg: &Config, wiring: &Wiring) -> Result<Vec<Arc<dyn Checker>>> {
+    let security = SecurityModule::with_policy(cfg.security_policy());
+    let mut checkers = vec![];
+    for entry in cfg.plugins.iter().filter(|p| p.enabled) {
+        let name = &entry.manifest.name;
+        // Others are not asked about, so that a project can be prepared in any case.
+        let Some(Construct::Check(open)) = CATALOG.iter().find(|b| b.name == name).map(|b| &b.construct) else {
+            continue;
+        };
+        approve(entry, wiring).with_context(|| format!("plugin '{name}' refused"))?;
+        security.verify(&entry.manifest).map_err(|e| anyhow!("plugin '{name}' refused: {e}"))?;
+        checkers.push(open(wiring).with_context(|| format!("plugin '{name}' failed to start"))?);
+    }
+    Ok(checkers)
 }
 
 /// Make this process the board's only worker.
@@ -464,6 +510,7 @@ fn policy_of(capabilities: &[Capability]) -> SecurityPolicy {
             Capability::Network(h) => policy.network_allowlist.push(h.clone()),
             Capability::Shell => policy.allow_shell = true,
             Capability::Git => policy.allow_git = true,
+            Capability::SandboxedRun => policy.allow_sandboxed_run = true,
         }
     }
     policy
@@ -750,6 +797,21 @@ mod tests {
         let cfg = config(&project(&allowed));
         let (_, plugins) = boot(&cfg, &in_memory(&cfg)).unwrap();
         assert!(plugins.workspace.is_none());
+    }
+
+    #[test]
+    fn checks_need_their_plugin_permission_and_a_workspace() {
+        let on = edited("enabled      = false\nmax_minutes", "enabled      = true\nmax_minutes");
+        assert_refused(&on, &in_memory(&on), "provides wyrtloom.check");
+        let text = SHIPPED.replace("enabled      = false\nmax_minutes", "enabled      = true\nmax_minutes");
+        let text = text.replace("enabled      = false\nimplements   = [{ contract = \"wyrtloom.check\"", "implements   = [{ contract = \"wyrtloom.check\"");
+        let cfg = config(&text);
+        assert_refused(&cfg, &in_memory(&cfg), "provides wyrtloom.workspace");
+        assert!(checkers(&cfg, &in_memory(&cfg)).is_err(), "not allowed yet");
+        let cfg = config(&text.replace("allow_sandboxed_run = false", "allow_sandboxed_run = true"));
+        assert_eq!(checkers(&cfg, &in_memory(&cfg)).unwrap().len(), 1);
+        let shipped = config(SHIPPED);
+        assert!(checkers(&shipped, &in_memory(&shipped)).unwrap().is_empty());
     }
 
     #[test]

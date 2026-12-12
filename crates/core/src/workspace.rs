@@ -4,10 +4,13 @@
 //! which the host checks here and hands to a [`Workspace`] to record on a branch
 //! of the card's own. A person merges them.
 
+use crate::check::Checked;
 use crate::kanban::{KanbanBoard, KanbanError, Work};
+use crate::report::{is_reserved, Merging, Recorder};
 use crate::types::{ActorId, TaskId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::Path;
 use thiserror::Error;
 
 /// Most files a card may be sent, and most it may change in one reply.
@@ -90,6 +93,31 @@ pub struct Changes {
     pub truncated: bool,
 }
 
+/// A file that a card changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChangedFile {
+    pub path: String,
+    /// New and changed lines, first and last, as they are numbered now.
+    pub lines: Vec<(u32, u32)>,
+    /// Whether it was deleted.
+    pub gone: bool,
+}
+
+/// Copies of a project that were written out to be checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exported {
+    pub commit: String,
+    /// The commit its changes are compared with.
+    pub base: String,
+    /// Every file there is now.
+    pub files: Vec<String>,
+    pub changed: Vec<ChangedFile>,
+}
+
+/// Files to add to a merge. It is given what a file holds where the merge goes, and
+/// whether other work was merged there since the branch began.
+pub type Extra<'a> = &'a dyn Fn(&dyn Fn(&str) -> Option<String>, bool) -> Vec<FileWrite>;
+
 #[derive(Error, Debug, PartialEq, Eq)]
 pub enum WorkspaceError {
     #[error("there is no project '{0}' in wyrtloom.toml")]
@@ -156,6 +184,28 @@ pub trait Workspace: Send + Sync {
     /// Merge the branch, which must still be at `commit`. Merging it again does
     /// nothing.
     fn merge(&self, branch: &Branch, commit: &str, message: &str) -> Result<(), WorkspaceError>;
+
+    /// Like `merge`, with files of the host's own in the same commit.
+    fn merge_with(
+        &self,
+        _branch: &Branch,
+        _commit: &str,
+        _message: &str,
+        _extra: Extra,
+    ) -> Result<(), WorkspaceError> {
+        Err(WorkspaceError::Refused("this workspace cannot add files to a merge".into()))
+    }
+
+    /// Write the project as it is on the branch to the new folder `new`, and as it was
+    /// before the branch's changes to the new folder `old`.
+    fn export(&self, _branch: &Branch, _new: &Path, _old: &Path) -> Result<Exported, WorkspaceError> {
+        Err(WorkspaceError::Refused("this workspace cannot copy a project".into()))
+    }
+
+    /// Write the project as it is with all merged work to the new folder `to`.
+    fn export_merged(&self, _project: &str, _to: &Path) -> Result<(), WorkspaceError> {
+        Err(WorkspaceError::Refused("this workspace cannot copy a project".into()))
+    }
 }
 
 /// One change in an agent's reply: new content, edits, or deletion.
@@ -273,6 +323,9 @@ pub fn apply(
         if path == "." || !work.files.iter().any(|f| covers(f, &path)) {
             return Err(format!("the card may not change {path}"));
         }
+        if is_reserved(&path) {
+            return Err(format!("{path} is written by Wyrtloom and cannot be changed"));
+        }
         if writes.iter().any(|w| w.path == path) {
             return Err(format!("{path} is changed twice in one reply"));
         }
@@ -321,18 +374,25 @@ pub enum MergeError {
     Board(#[from] KanbanError),
     #[error(transparent)]
     Workspace(#[from] WorkspaceError),
+    /// The check found something that a person must accept knowingly.
+    #[error("the check says: {0}; merging it has to be confirmed")]
+    Unconfirmed(String),
 }
 
 /// Merge the changes that the open question `question` of card `id` is about, and
-/// mark the card done, on behalf of the person `actor`.
+/// mark the card done, on behalf of the person `actor`. If a check found it wanting,
+/// `confirmed` has to say that the person knows. With a `recorder`, the result of the
+/// check is written into the project.
 ///
 /// The merge comes first: if recording it fails, approving again finds it made.
 pub fn approve(
     board: &dyn KanbanBoard,
     workspace: &dyn Workspace,
+    recorder: Option<&Recorder>,
     id: TaskId,
     question: uuid::Uuid,
     actor: ActorId,
+    confirmed: bool,
 ) -> Result<(), MergeError> {
     let task = board.get(id)?;
     let open = task.question.filter(|q| q.id == question).ok_or(KanbanError::QuestionClosed)?;
@@ -341,8 +401,40 @@ pub fn approve(
     };
     // Parts are merged without a question, so this card is not one.
     let branch = Branch { project: work.project, card: id, parent: None };
-    workspace.merge(&branch, &proposal.commit, &message(&task.title, id))?;
+    let mut message = message(&task.title, id);
+    let Some(check) = &proposal.check else {
+        workspace.merge(&branch, &proposal.commit, &message)?;
+        return Ok(board.accept_changes(id, question, actor)?);
+    };
+    if check.needs_confirmation() && !confirmed {
+        return Err(MergeError::Unconfirmed(check.verdict.to_string()));
+    }
+    message.push_str(&format!("Wyrtloom-Check: {}\n", check.summary()));
+    match recorder {
+        // Only what was checked may be recorded as checked.
+        Some(recorder) if check.commit == proposal.commit => {
+            record(workspace, recorder, check, &branch, &task.title, &actor, &message)?
+        }
+        _ => workspace.merge(&branch, &proposal.commit, &message)?,
+    }
     Ok(board.accept_changes(id, question, actor)?)
+}
+
+fn record(
+    workspace: &dyn Workspace,
+    recorder: &Recorder,
+    check: &Checked,
+    branch: &Branch,
+    title: &str,
+    actor: &ActorId,
+    message: &str,
+) -> Result<(), WorkspaceError> {
+    let card = branch.card.to_string();
+    let by = actor.strip_prefix("human:").unwrap_or(actor);
+    workspace.merge_with(branch, &check.commit, message, &|read, moved| {
+        let merging = Merging { project: &branch.project, card: &card, title, by, moved };
+        recorder.files(check, &merging, read)
+    })
 }
 
 /// The commit message for a card. It names no person: the board knows who, and

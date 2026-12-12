@@ -102,15 +102,10 @@ These are checked out alongside `wyrtloom` (e.g. `../wyrtloom-config`):
 
 ## Building the core
 
-The Rust toolchain is not on the default `PATH` in this environment. Put it on
-`PATH` first:
-
-```sh
-export PATH="/home/autumn/.hermes/profiles/coder/home/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:$PATH"
-```
+It needs a stable Rust toolchain, for example from `rustup`.
 
 The workspace needs these repos checked out beside it: `wyrtloom-config`, `wyrtloom-provider-nous`,
-`wyrtloom-provider-hermes`, `wyrtloom-workspace-git`, `wyrtloom-dashboard-api`, `wyrtloom-store-sqlite`, `wyrtloom-users` and `wyrtloom-clientauth-tofu`.
+`wyrtloom-provider-hermes`, `wyrtloom-workspace-git`, `wyrtloom-check-python`, `wyrtloom-dashboard-api`, `wyrtloom-store-sqlite`, `wyrtloom-users` and `wyrtloom-clientauth-tofu`.
 Then build and test from the `wyrtloom` repo root:
 
 ```sh

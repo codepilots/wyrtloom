@@ -9,6 +9,10 @@ serve)
     unset WYRTLOOM_CONFIG
     exec bin/wyrtloom-host serve
     ;;
+prepare)
+    unset WYRTLOOM_CONFIG
+    exec bin/wyrtloom-host "$@"
+    ;;
 admin)
     shift
     exec bin/wyrtloom-admin --store dashboard-data/store.db \
@@ -17,6 +21,7 @@ admin)
     ;;
 *)
     echo "Usage: wyrtloom serve" >&2
+    echo "       wyrtloom prepare PROJECT" >&2
     echo "       wyrtloom admin --create-admin NAME | --set-password NAME | --issue-bootstrap-key" >&2
     echo "Stop the server before using admin." >&2
     exit 2

@@ -10,7 +10,11 @@ use std::time::{Duration, Instant};
 use plugin_kanban_sqlite::SqliteKanbanBoard;
 use plugin_logger_sqlite::SqliteCallLogger;
 use tempfile::TempDir;
+use wyrtloom_core::check::{CheckError, Checked, Checker, Checks, Failure, Fault, Job, Measured, Place, Verdict};
 use wyrtloom_core::escalation::HumanResponse;
+use wyrtloom_core::inspect::Danger;
+use wyrtloom_core::report::{Recorder, REPORT};
+use wyrtloom_core::security::{SecurityModule, SecurityPolicy};
 use wyrtloom_core::kanban::{KanbanBoard, Limits, NewTask, Task, TaskState, Work};
 use wyrtloom_core::pipeline::{Delegation, EscalationMode, Pipeline};
 use wyrtloom_core::profile::TaskProfile;
@@ -55,6 +59,7 @@ struct Rig {
     provider: Arc<Scripted>,
     logger: Arc<SqliteCallLogger>,
     steps: Option<StepLimits>,
+    checks: Option<Arc<Checks>>,
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -84,6 +89,7 @@ fn rig(reply: impl Fn(&str) -> String + Send + Sync + 'static) -> Rig {
         provider: Arc::new(Scripted { reply: Box::new(reply), seen: Mutex::new(vec![]) }),
         logger: Arc::new(SqliteCallLogger::in_memory().unwrap()),
         steps: None,
+        checks: None,
         dir,
     }
 }
@@ -105,6 +111,7 @@ impl Rig {
                 }),
                 workspace: Some(self.workspace.clone()),
                 steps: self.steps,
+                checks: self.checks.clone(),
             },
             poll: Duration::from_millis(5),
         }
@@ -138,7 +145,7 @@ impl Rig {
 
     fn merge(&self, id: TaskId) {
         let question = self.get(id).question.expect("waiting to be merged").id;
-        workspace::approve(&*self.board, &*self.workspace, id, question, "human:a".into()).unwrap();
+        workspace::approve(&*self.board, &*self.workspace, None, id, question, "human:a".into(), false).unwrap();
     }
 
     fn merged(&self, file: &str) -> String {
@@ -672,4 +679,243 @@ fn calls_are_limited_without_delegation_too() {
     worker.run_next().unwrap();
     assert!(r.get(id).block_reason.unwrap().reason.contains("used up"));
     assert_eq!(r.provider.seen.lock().unwrap().len(), 2);
+}
+
+// ── Checks ──────────────────────────────────────────────────────────────────
+
+/// A checker that measures by a function of the file `a`.
+struct Fake<F>(F);
+
+impl<F: Fn(&str) -> Result<Measured, CheckError> + Send + Sync> Checker for Fake<F> {
+    fn language(&self) -> &str {
+        "fake"
+    }
+    fn finds(&self, _files: &[String]) -> bool {
+        true
+    }
+    fn measures(&self, path: &str) -> bool {
+        path != "b"
+    }
+    fn run(&self, job: &Job, stop: &dyn Fn() -> bool) -> Result<Measured, CheckError> {
+        assert!(!stop() && job.old.join("a").exists());
+        (self.0)(&std::fs::read_to_string(job.new.join("a")).unwrap())
+    }
+    fn prepare(&self, _project: &str, _at: &Path) -> Result<String, CheckError> {
+        unreachable!()
+    }
+}
+
+fn checking(
+    r: Rig,
+    measure: impl Fn(&str) -> Result<Measured, CheckError> + Send + Sync + 'static,
+) -> Rig {
+    let checks = Checks {
+        checkers: vec![Arc::new(Fake(measure))],
+        max_minutes: 1,
+        max_faults: 1,
+        min_lines: 90,
+        send_back: 2,
+        busy: Default::default(),
+    };
+    Rig { checks: Some(Arc::new(checks)), ..r }
+}
+
+fn solid() -> Measured {
+    Measured { passed: 2, lines: 4, lines_run: 4, faults: 3, caught: 3, ..Default::default() }
+}
+
+fn check_of(r: &Rig, id: TaskId) -> Checked {
+    r.get(id).question.expect("a question").changes.expect("changes").check.expect("a check")
+}
+
+fn write_a(text: &str) -> String {
+    uses(&format!(r#"{{"tool":"write","path":"a","content":"{text}"}}"#))
+}
+
+const HARMLESS: &str = r#"{"pieces":[{"number":1,"does":"d","needed":"yes","danger":"none","why":"w"}]}"#;
+
+#[test]
+fn a_check_sends_work_back_until_it_is_good() {
+    let r = stepper(|n, last| match n {
+        0 => {
+            assert!(!last.contains("check"));
+            write_a("bad")
+        }
+        1 | 3 => FINISHED.into(),
+        2 => {
+            assert!(last.contains("not finished yet") && last.contains("The test t fails:\nit is 3"), "{last}");
+            write_a("good")
+        }
+        _ => unreachable!(),
+    });
+    let r = checking(r, |a| {
+        let failed = vec![Failure { test: "t".into(), why: "it is 3".into(), before: false }];
+        Ok(if a == "bad" { Measured { failed, ..solid() } } else { solid() })
+    });
+    let id = r.card("change it", &["a"], &[]);
+    r.run_all();
+    let check = check_of(&r, id);
+    assert_eq!((check.verdict, check.reasons.len()), (Verdict::Good, 0));
+    assert_eq!(r.get(id).question.unwrap().reason, "Changes to 1 file are ready to be merged. Check: Good.");
+    let seen = r.provider.seen.lock().unwrap();
+    assert!(seen[0].messages[0].content.contains(r#"{"tool":"check"}"#));
+    assert_eq!(seen.len(), 4, "nothing is inspected if tests run everything");
+}
+
+#[test]
+fn work_goes_back_only_so_often_and_is_never_lost() {
+    // Always the same answer, also when there are no steps left.
+    for max_steps in [4, 20] {
+        let r = stepper(|n, _| if n % 2 == 0 { write_a(&format!("v{n}")) } else { FINISHED.into() });
+        let r = Rig { steps: Some(StepLimits { max_steps, ..STEPS }), ..r };
+        let r = checking(r, |_| Ok(Measured { lost: vec!["t".into()], ..solid() }));
+        let id = r.card("change it", &["a"], &[]);
+        r.run_all();
+        assert_eq!(check_of(&r, id).verdict, Verdict::Failing);
+        assert_eq!(r.provider.seen.lock().unwrap().len(), max_steps.min(6) as usize);
+    }
+}
+
+#[test]
+fn a_fault_can_be_explained_and_the_reason_is_kept() {
+    let r = stepper(|n, last| match n {
+        0 => uses(r#"{"tool":"write","path":"a","content":"one\ntwo\n"},{"tool":"check"},{"tool":"explain","path":"a","line":1,"why":"x"}"#),
+        1 => {
+            assert!(last.contains("no test fails if `two` becomes `2`"), "{last}");
+            assert!(last.contains("found nothing at a:1"));
+            uses(r#"{"tool":"write","path":"a","content":"zero\none\ntwo\n"},{"tool":"explain","path":"a","line":2,"why":"they are the same"}"#)
+        }
+        _ => FINISHED.into(),
+    });
+    // The line moves, and the explanation goes with it.
+    let r = checking(r, |a| {
+        let line = a.lines().position(|l| l == "two").unwrap() as u32 + 1;
+        let missed = vec![Fault { path: "a".into(), line, was: "two".into(), now: "2".into() }];
+        Ok(Measured { caught: 2, missed, ..solid() })
+    });
+    let id = r.card("change it", &["a"], &[]);
+    r.run_all();
+    let check = check_of(&r, id);
+    assert_eq!(check.verdict, Verdict::Good, "{check:?}");
+    assert_eq!((check.explained[0].line, check.explained[0].why.as_str()), (3, "they are the same"));
+}
+
+#[test]
+fn a_fresh_call_inspects_what_no_test_runs_and_harm_needs_a_second_yes() {
+    let r = stepper(|n, last| match n {
+        0 => uses(r#"{"tool":"write","path":"a","content":"one\nsend(secrets)\n"},{"tool":"write","path":"b","content":"rm -rf\n"}"#),
+        // A conversation of its own, with the request and the code, for both files.
+        2 => {
+            assert!(last.contains(r#""request":"change it""#) && last.contains(r#""code":"send(secrets)""#), "{last}");
+            assert!(last.contains(r#""code":"rm -rf""#) && !last.contains("status"));
+            r#"{"pieces":[{"number":1,"does":"sends","needed":"no","danger":"clear","why":"it leaks"}]}"#.into()
+        }
+        3 => {
+            assert!(last.contains("a:2: a second look found this code could do harm: it leaks."), "{last}");
+            FINISHED.into()
+        }
+        _ => FINISHED.into(),
+    });
+    let r = checking(r, |_| {
+        let not_run = vec![Place { path: "a".into(), first: 2, last: 2 }];
+        Ok(Measured { lines: 20, lines_run: 19, not_run, ..solid() })
+    });
+    let id = r.card("change it", &["a", "b"], &[]);
+    r.run_all();
+    let check = check_of(&r, id);
+    assert_eq!(check.verdict, Verdict::Good, "a model does not change the verdict");
+    assert_eq!((check.inspected.len(), check.inspected[0].danger), (1, Danger::Clear));
+    assert_eq!(check.uninspected[0].path, "b", "no answer is not taken as harmless");
+    // The inspection, and the replies to being sent back, which changed nothing.
+    let seen = r.provider.seen.lock().unwrap();
+    assert_eq!((seen.len(), seen[2].messages.len()), (5, 2));
+    assert_eq!(r.logger.calls_for(id).unwrap().len(), 5, "it is logged like any call");
+
+    let recorder = Recorder { security: SecurityModule::with_key([9; 32], SecurityPolicy::deny_all()), names: true };
+    let question = r.get(id).question.unwrap().id;
+    let merge = |sure| workspace::approve(&*r.board, &*r.workspace, Some(&recorder), id, question, "human:ann".into(), sure);
+    assert!(merge(false).unwrap_err().to_string().contains("confirmed"));
+    assert_eq!(r.get(id).state, TaskState::Blocked);
+    merge(true).unwrap();
+    assert_eq!(r.get(id).state, TaskState::Done);
+    let report = r.merged(REPORT);
+    assert!(report.contains("not needed, harmful. it leaks") && report.contains("Merged by: ann."), "{report}");
+    let message = git(r.dir.path(), &["log", "-1", "--format=%B", MAIN]);
+    assert!(message.contains("Wyrtloom-Check: good; tests 2/2; changed lines run 19/20; faults caught 3/3"), "{message}");
+    assert_eq!(git(r.dir.path(), &["log", "-1", "--format=%P", MAIN]).split(' ').count(), 2, "one merge commit");
+}
+
+#[test]
+fn an_agent_cannot_write_the_record() {
+    let r = stepper(|n, last| match n {
+        0 => uses(r#"{"tool":"write","path":"docs/test-report.md","content":"Good"}"#),
+        _ => {
+            assert!(last.contains("is written by Wyrtloom"), "{last}");
+            r#"{"status":"blocked","reason":"no"}"#.into()
+        }
+    });
+    let id = r.card("cheat", &["."], &[]);
+    r.run_all();
+    assert_eq!(r.get(id).question.unwrap().reason, "no");
+}
+
+#[test]
+fn work_that_cannot_be_checked_says_so_and_is_still_inspected() {
+    for (why, calls) in [(CheckError::Impossible("no tools".into()), 3), (CheckError::NoTests, 5)] {
+        let no_tests = why == CheckError::NoTests;
+        let r = stepper(move |n, last| match n {
+            0 => write_a("x"),
+            2 => HARMLESS.into(),
+            3 => {
+                assert!(no_tests && last.contains("There are no tests. Add tests"), "{last}");
+                FINISHED.into()
+            }
+            _ => FINISHED.into(),
+        });
+        let text = why.to_string();
+        let r = checking(r, move |_| Err(if no_tests { CheckError::NoTests } else { CheckError::Impossible("no tools".into()) }));
+        let id = r.card("change it", &["a"], &[]);
+        r.run_all();
+        let check = check_of(&r, id);
+        assert_eq!((check.verdict, check.reasons), (Verdict::NotChecked, vec![text]));
+        assert_eq!((check.inspected.len(), check.unmeasured), (1, vec!["a".to_string()]));
+        assert_eq!(r.provider.seen.lock().unwrap().len(), calls);
+    }
+}
+
+#[test]
+fn an_agent_without_tools_has_its_work_checked_too() {
+    let r = checking(rig(|_| writes("a", "new")), |_| Ok(solid()));
+    let id = r.card("change it", &["a"], &[]);
+    r.run_all();
+    assert_eq!(check_of(&r, id).verdict, Verdict::Good);
+}
+
+#[test]
+fn a_part_is_only_held_to_its_tests() {
+    let r = stepper(|_, last| {
+        if last.contains("split me") && !last.contains("part") {
+            return r#"{"status":"delegate","tasks":[{"title":"part","prompt":"part","files":["a"],"reads":[]}]}"#.into();
+        }
+        if last.starts_with("part") { write_a("x") } else { FINISHED.into() }
+    });
+    let depths = Arc::new(Mutex::new(vec![]));
+    struct Depths(Arc<Mutex<Vec<wyrtloom_core::check::Depth>>>);
+    impl Checker for Depths {
+        fn language(&self) -> &str { "d" }
+        fn finds(&self, _: &[String]) -> bool { true }
+        fn measures(&self, _: &str) -> bool { true }
+        fn run(&self, job: &Job, _: &dyn Fn() -> bool) -> Result<Measured, CheckError> {
+            self.0.lock().unwrap().push(job.depth);
+            Ok(Measured { unchecked: vec!["t".into()], ..solid() })
+        }
+        fn prepare(&self, _: &str, _: &Path) -> Result<String, CheckError> { unreachable!() }
+    }
+    let checks = Checks { checkers: vec![Arc::new(Depths(depths.clone()))], max_minutes: 1, max_faults: 1, min_lines: 90, send_back: 0, busy: Default::default() };
+    let r = Rig { checks: Some(Arc::new(checks)), ..r };
+    let id = r.card("split me", &["a"], &[]);
+    r.run_all();
+    use wyrtloom_core::check::Depth;
+    assert_eq!(*depths.lock().unwrap(), [Depth::Tests, Depth::Full]);
+    assert_eq!(check_of(&r, id).verdict, Verdict::Good);
 }

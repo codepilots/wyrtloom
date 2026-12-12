@@ -54,11 +54,9 @@ switch to the git form and pin a `rev`.
 
 ### Rust
 
-Use the pinned stable toolchain from the hermes profile. Put its `cargo`/`rustc`
-on `PATH` for the session:
+Use the stable toolchain from `rustup`, which puts `cargo` and `rustc` in `~/.cargo/bin`:
 
 ```bash
-export PATH="/home/autumn/.hermes/profiles/coder/home/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:$PATH"
 cargo --version   # cargo 1.96.0
 ```
 

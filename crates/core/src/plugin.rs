@@ -21,6 +21,9 @@ pub enum Capability {
     Network(String),
     Shell,
     Git,
+    /// Running code from a project, only where it can reach nothing: no network, no
+    /// files but copies, and limited resources.
+    SandboxedRun,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,6 +125,7 @@ impl CoreContractVersions {
         m.insert("wyrtloom.client_auth".into(), SemVer::new(0, 1, 0));
         m.insert("wyrtloom.frontend".into(),    SemVer::new(0, 1, 0));
         m.insert("wyrtloom.workspace".into(),   SemVer::new(0, 1, 0));
+        m.insert("wyrtloom.check".into(),       SemVer::new(0, 1, 0));
         Self(m)
     }
 

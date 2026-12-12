@@ -15,6 +15,8 @@ file_write_prefixes = ["."]
 network_allowlist   = ["localhost", "127.0.0.1"]
 allow_shell = false
 allow_git   = false
+# Running a project's code where it can reach nothing: see [check].
+allow_sandboxed_run = false
 
 [provider]
 # Local mode: a local Ollama. base_url must be http://localhost… /
@@ -50,6 +52,23 @@ max_calls = 100  # LLM calls by that card and everything below it
 # has tools of its own. See docs/agent-loop.md.
 max_steps = 12   # LLM calls in one run; finishing is one of them
 max_tools = 8    # tools in one step
+
+[check]
+# Runs the tests of a project when an agent has changed it, in a sandbox without network,
+# and tells the agent what they miss. A person sees the result before merging, and it is
+# recorded in the project, in docs/test-report.md. Python so far. Linux only. To use it:
+#   1. here: enabled = true
+#   2. [security]: allow_sandboxed_run = true
+#   3. the [[plugin]] wyrtloom-check-python below: enabled = true
+#   4. [agent]: max_steps = 20, as putting right what a check finds takes steps
+#   5. for each project, once and after its dependencies change: wyrtloom prepare NAME
+# See docs/checks.md.
+enabled      = false
+max_minutes  = 10    # for one whole check
+max_faults   = 100   # small faults planted to see whether a test notices
+min_lines    = 90    # percent of changed lines that tests must run
+send_back    = 2     # times a check returns a card's work to the agent
+report_names = true  # whether the record names the person who merged
 
 [worker]
 # Cards that may run at the same time, from 1 to 8. With a local model, each needs
@@ -160,6 +179,15 @@ name       = "plugin-bus-tokio"
 version    = "0.1.0"
 class      = "safe"
 implements = [{ contract = "wyrtloom.bus", version = "0.1.0" }]
+
+# Checks Python projects: see [check]. Needs the programs bwrap, systemd-run and uv.
+[[plugin]]
+name         = "wyrtloom-check-python"
+version      = "0.1.0"
+class        = "unsafe"
+enabled      = false
+implements   = [{ contract = "wyrtloom.check", version = "0.1.0" }]
+capabilities = [{ kind = "sandboxed_run" }, { kind = "file_write", target = "." }]
 
 # The dashboard: a frontend that shows the core's state and queues task runs. It
 # starts with `wyrtloom serve`, never with the demo. Set enabled = false to serve

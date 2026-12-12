@@ -130,6 +130,7 @@ fn rig(
             delegation: None,
             workspace: None,
             steps: None,
+            checks: None,
         },
     }
 }

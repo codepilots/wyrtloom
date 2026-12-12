@@ -1364,7 +1364,7 @@ mod tests {
                 can_retry: false,
                 asked_at: Timestamp::now(),
                 plan: None,
-                changes: changes.map(|commit| wyrtloom_core::kanban::Proposal { commit, result: "R".into() }),
+                changes: changes.map(|commit| wyrtloom_core::kanban::Proposal { commit, result: "R".into(), check: None }),
             };
             let open = question.id;
             b.ask(id, "w".into(), question, Checkpoint::new("go")).unwrap();
@@ -2112,7 +2112,7 @@ mod tests {
             can_retry: true,
             asked_at: Timestamp::now(),
             plan: None,
-            changes: Some(Proposal { commit: "c0ffee".repeat(7), result: "did it".into() }),
+            changes: Some(Proposal { commit: "c0ffee".repeat(7), result: "did it".into(), check: None }),
         };
         let qid = question.id;
         b.ask(id, "agent".into(), question, saved()).unwrap();

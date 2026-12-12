@@ -109,5 +109,5 @@ there too. File contents that were read are not stored again.
 
 ## What is left
 
-Tools from plugins. The first is checking a project's tests, which runs code an agent wrote: see the design in
+Tools from plugins in general. One exists: checking a project's tests, which adds the tools `check` and `explain`. See
 [checks.md](checks.md).

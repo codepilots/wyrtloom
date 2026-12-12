@@ -3860,12 +3860,23 @@ dependencies = [
  "url",
  "uuid",
  "wat",
+ "wyrtloom-check-python",
  "wyrtloom-config",
  "wyrtloom-core",
  "wyrtloom-dashboard-api",
  "wyrtloom-provider-hermes",
  "wyrtloom-provider-nous",
  "wyrtloom-workspace-git",
+]
+
+[[package]]
+name = "wyrtloom-check-python"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "toml",
+ "wyrtloom-core",
 ]
 
 [[package]]

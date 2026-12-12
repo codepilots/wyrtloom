@@ -20,11 +20,13 @@ use crate::kanban::{
     BlockReason, BlockedBy, Checkpoint, KanbanBoard, KanbanError, Limits, NewTask, Part, Plan,
     Proposal, Question, TaskState, MAX_ANSWER_BYTES,
 };
+use crate::check::{Checked, Checks};
+use crate::inspect;
 use crate::logger::{CallLog, CallLogger, CallOutcome, MAX_OUTPUT_BYTES};
 use crate::profile::TaskProfile;
-use crate::provider::{GenerationRequest, LlmProvider, Message};
+use crate::provider::{GenerationRequest, LlmProvider, Message, MessageRole};
 use crate::types::{ActorId, TaskId, Timestamp};
-use crate::steps::{tools_prompt, tools_schema, Desk, StepLimits, Steps, ToolCall, FILES_PROMPT};
+use crate::steps::{tools_prompt, tools_schema, Checking, Desk, StepLimits, Steps, ToolCall, FILES_PROMPT};
 use crate::workspace::{self, Branch, FileChange, Workspace, WorkspaceError};
 
 /// Most LLM attempts one run may make, however often the human asks for a retry.
@@ -45,10 +47,15 @@ pub struct Pipeline {
     /// How far agents may go with tools on a card's files. `None`: they are sent the
     /// files and reply once with all changes, as suits an agent with tools of its own.
     pub steps: Option<StepLimits>,
+    /// How finished work on files is checked. `None`: it is not.
+    pub checks: Option<Arc<Checks>>,
 }
 
 /// The smallest output budget in which an agent can write out changed files.
 const WORK_OUTPUT_TOKENS: u32 = 8192;
+
+/// Room for judging a dozen pieces of code.
+const INSPECT_OUTPUT_TOKENS: u32 = 4096;
 
 /// See `docs/delegation.md`.
 #[derive(Debug, Clone, Copy)]
@@ -139,8 +146,8 @@ fn parse_llm_output(text: &str) -> Result<Reply, String> {
 /// path before its content, and a status first.
 ///
 /// `tools` is for an agent that changes files with tools: how many it may use at once,
-/// or 0 if it has to finish.
-fn reply_schema(works_on_files: bool, may_split: bool, tools: Option<u32>) -> String {
+/// or 0 if it has to finish. `checks` is whether it can have its work checked.
+fn reply_schema(works_on_files: bool, may_split: bool, tools: Option<u32>, checks: bool) -> String {
     const TEXT: &str = r#"{"type":"string"}"#;
     fn object(fields: &[(&str, &str)]) -> String {
         let names: Vec<_> = fields.iter().map(|(name, _)| format!("\"{name}\"")).collect();
@@ -173,7 +180,7 @@ fn reply_schema(works_on_files: bool, may_split: bool, tools: Option<u32>) -> St
         part.extend([("files", paths.as_str()), ("reads", &paths)]);
     }
     let mut forms = vec![object(&done), object(&[("status", &blocked), ("reason", TEXT)])];
-    let (using, tools) = (status("use"), tools.filter(|n| *n > 0).map(tools_schema));
+    let (using, tools) = (status("use"), tools.filter(|n| *n > 0).map(|n| tools_schema(n, checks)));
     if let Some(tools) = &tools {
         forms.insert(0, object(&[("status", &using), ("tools", tools)]));
     }
@@ -367,7 +374,7 @@ impl Pipeline {
         };
         let mut system_prompt = self.profile.system_prompt.clone();
         match (&desk, &self.steps) {
-            (Some(_), Some(limits)) => system_prompt.push_str(&tools_prompt(limits)),
+            (Some(_), Some(limits)) => system_prompt.push_str(&tools_prompt(limits, self.checks.is_some())),
             (Some(_), None) => system_prompt.push_str(FILES_PROMPT),
             _ => {}
         }
@@ -502,7 +509,7 @@ impl Pipeline {
             last.content = format!("{}\n\n{}", last.content, desk.describe(&files, run.turns.len() > 1));
             tokens = tokens.max(WORK_OUTPUT_TOKENS);
         }
-        self.call(task_id, &messages, tokens, &reply_schema(desk.is_some(), may_split, None), run)
+        self.call(task_id, &messages, tokens, &reply_schema(desk.is_some(), may_split, None, false), run)
     }
 
     /// Let the agent work on the card's files with tools, until it is done or cannot go
@@ -525,16 +532,22 @@ impl Pipeline {
         let tokens = limits.output_tokens().max(self.profile.max_output_tokens);
         let mut steps = Steps::new(limits);
         // What was done so far is on the branch, so a person can let it go on.
-        let pause = |reason: String| Ok(Err(Blocked { reason, reply: None, unusable: false }));
+        // Work that was done once is not lost because the agent could not better it.
+        let mut finished: Option<(String, String)> = None;
+        let mut sent_back = 0;
+        let pause = |reason: String, finished: Option<(String, String)>| match finished {
+            Some((result, raw)) => Ok(Ok(Attempt::Done { result, files: vec![], raw })),
+            None => Ok(Err(Blocked { reason, reply: None, unusable: false })),
+        };
         loop {
             let Some(last) = steps.next() else {
                 return pause(format!(
                     "The agent has used all its {} replies and is not done. What it changed is kept. \
                      Continue to let it go on.",
                     limits.max_steps
-                ));
+                ), finished);
             };
-            let schema = reply_schema(true, may_split && !last, Some(if last { 0 } else { limits.max_tools }));
+            let schema = reply_schema(true, may_split && !last, Some(if last { 0 } else { limits.max_tools }), desk.checking.is_some());
             let messages = steps.messages(&opening);
             match self.call(task_id, &messages, tokens, &schema, run)? {
                 Ok(Attempt::Use { calls, raw }) => {
@@ -543,7 +556,7 @@ impl Pipeline {
                         eprintln!("[wyrtloom] the tools used could not be logged: {e}");
                     }
                     if went.map_err(broken)? {
-                        return pause("The agent keeps repeating the same step. What it changed is kept.".into());
+                        return pause("The agent keeps repeating the same step. What it changed is kept.".into(), finished);
                     }
                     // Getting on with the work is not failing.
                     run.attempts = 0;
@@ -556,7 +569,7 @@ impl Pipeline {
                             if steps.unusable(&raw, &why) {
                                 continue;
                             }
-                            return pause(format!("the agent's changes cannot be used: {why}"));
+                            return pause(format!("the agent's changes cannot be used: {why}"), finished);
                         }
                         Err(e) => return Err(broken(e)),
                     }
@@ -567,13 +580,24 @@ impl Pipeline {
                             continue;
                         }
                         // Nobody would look at the card again if it were done now.
-                        return pause("The agent says it is done but has changed no file.".into());
+                        return pause("The agent says it is done but has changed no file.".into(), finished);
+                    }
+                    if let (Some(checking), Some(checked)) = (&desk.checking, self.check(task_id, desk, run)?) {
+                        let advice = checked.advice(desk.branch.parent.is_some(), checking.checks.min_lines);
+                        if let Some(advice) = advice.filter(|_| sent_back < checking.checks.send_back) {
+                            if steps.send_back(&raw, &advice) {
+                                eprintln!("[wyrtloom] task {task_id}: the check sent the work back");
+                                sent_back += 1;
+                                finished = Some((result, raw));
+                                continue;
+                            }
+                        }
                     }
                     return Ok(Ok(Attempt::Done { result, files: vec![], raw }));
                 }
                 Err(Blocked { reason, reply: Some(raw), unusable: true }) => {
                     if !steps.unusable(&raw, &reason) {
-                        return pause(format!("{reason} This happened several times in a row."));
+                        return pause(format!("{reason} This happened several times in a row."), finished);
                     }
                 }
                 other => return Ok(other),
@@ -591,17 +615,55 @@ impl Pipeline {
         run: &Checkpoint,
     ) -> Result<Result<Attempt, Blocked>, PipelineOutcome> {
         self.unless_stopped(task_id, run)?;
-        let max_calls = self.delegation.map(|d| d.max_calls).or(self.steps.map(|s| s.max_calls));
-        if let Some(max) = max_calls {
-            // Counted before it is made, so that a crash gives nothing back.
-            if let Err(e) = self.kanban.charge_call(task_id, max) {
-                return Err(self.record_blocked(task_id, e.to_string()));
-            }
+        if let Err(e) = self.charge(task_id) {
+            return Err(self.record_blocked(task_id, e.to_string()));
         }
         let made = self.attempt(task_id, messages, max_output_tokens, schema);
         // It may have been stopped meanwhile, and then nothing more is done.
         self.unless_stopped(task_id, run)?;
         Ok(made)
+    }
+
+    /// Count a call before it is made, so that a crash gives nothing back.
+    fn charge(&self, task_id: TaskId) -> Result<(), KanbanError> {
+        match self.delegation.map(|d| d.max_calls).or(self.steps.map(|s| s.max_calls)) {
+            Some(max) => self.kanban.charge_call(task_id, max),
+            None => Ok(()),
+        }
+    }
+
+    /// Check the card's work as it is now, and have a fresh model call inspect what no
+    /// test runs. `None` if there is nothing to check.
+    fn check(&self, task_id: TaskId, desk: &Desk, run: &Checkpoint) -> Result<Option<Checked>, PipelineOutcome> {
+        let broken = |e: WorkspaceError| self.record_blocked(task_id, e.to_string());
+        let Some(checking) = &desk.checking else { return Ok(None) };
+        let checked = desk.check().map_err(broken)?;
+        // It may have taken minutes.
+        self.unless_stopped(task_id, run)?;
+        let Some(places) = checking.to_inspect() else { return Ok(checked) };
+        // What people asked for, not what the agent made of it.
+        let asked = run.turns.iter().filter(|m| m.role == MessageRole::User);
+        let request = asked.map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n\n");
+        let read = |path: &str| desk.workspace.text(&desk.branch, path).ok().flatten();
+        match inspect::ask(&request, &places, &read) {
+            None => checking.inspected(vec![], places, Some("it could not be read as text".into())),
+            Some(asked) => {
+                let reply = self
+                    .charge(task_id)
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| self.generate(task_id, &asked.messages, INSPECT_OUTPUT_TOKENS, inspect::SCHEMA));
+                self.unless_stopped(task_id, run)?;
+                let (found, mut missing) = match &reply {
+                    Ok(raw) => inspect::answers(raw, &asked.places),
+                    Err(_) => (vec![], asked.places),
+                };
+                missing.extend(asked.left_out);
+                let why = reply.err().unwrap_or_else(|| "the model gave no usable answer, or there was too much".into());
+                checking.inspected(found, missing, Some(why));
+            }
+        }
+        // Again, as an explanation may be about what was just found.
+        desk.check().map_err(broken)
     }
 
     /// End the run if a person has asked for that. It can go on later from here.
@@ -629,7 +691,11 @@ impl Pipeline {
             parent: self.awaited_by(task_id).map_err(|e| e.to_string())?,
         };
         workspace.open(&branch, !resuming).map_err(|e| e.to_string())?;
-        Ok(Some(Desk { workspace, branch, work, message: workspace::message(title, task_id) }))
+        let checking = self.checks.clone().map(|checks| {
+            let board = self.kanban.clone();
+            Checking::new(checks, Box::new(move || board.get(task_id).is_ok_and(|t| t.stopping)))
+        });
+        Ok(Some(Desk { workspace, branch, work, message: workspace::message(title, task_id), checking }))
     }
 
     /// The card that this one is a part of, if it still waits for it.
@@ -671,11 +737,18 @@ impl Pipeline {
                 Err(e) => failed(e),
             };
         }
+        let check = match self.check(task_id, desk, run) {
+            Ok(check) => check,
+            Err(outcome) => return Ok(outcome),
+        };
         let n = changes.files.len();
-        let reason =
+        let mut reason =
             format!("Changes to {n} file{} are ready to be merged.", if n == 1 { "" } else { "s" });
+        if let Some(check) = &check {
+            reason += &format!(" Check: {}.", check.verdict);
+        }
         let mut question = self.question(&reason, true, None);
-        question.changes = Some(Proposal { commit: changes.commit, result });
+        question.changes = Some(Proposal { commit: changes.commit, result, check });
         // Doing the work is not failing, so a person may send it back any number of
         // times. The limit on calls still holds.
         let saved = Checkpoint { attempts: 0, ..run.clone() };
@@ -720,6 +793,37 @@ impl Pipeline {
         max_output_tokens: u32,
         schema: &str,
     ) -> Result<Attempt, Blocked> {
+        let raw = self
+            .generate(task_id, messages, max_output_tokens, schema)
+            .map_err(|reason| Blocked { reason, reply: None, unusable: false })?;
+
+        // ── verify: parse structured JSON output (finding 008) ────────────────
+        match parse_llm_output(&raw) {
+            Ok(Reply::Done { result, files }) => Ok(Attempt::Done { result, files, raw }),
+            Ok(Reply::Delegate(parts)) => Ok(Attempt::Split { parts, raw }),
+            Ok(Reply::Use(calls)) => Ok(Attempt::Use { calls, raw }),
+            Ok(Reply::Blocked(reason)) => Err(Blocked { reason, reply: Some(raw), unusable: false }),
+            Err(parse_err) => {
+                if debug_enabled() {
+                    eprintln!("[wyrtloom] could not parse LLM output: {}", parse_err);
+                }
+                Err(Blocked {
+                    reason: format!("The model's reply could not be used: {parse_err}. The reply is in the call log."),
+                    reply: Some(raw),
+                    unusable: true,
+                })
+            }
+        }
+    }
+
+    /// Call the LLM and log it, and return its reply, or why there is none.
+    fn generate(
+        &self,
+        task_id: TaskId,
+        messages: &[Message],
+        max_output_tokens: u32,
+        schema: &str,
+    ) -> Result<String, String> {
         let req = GenerationRequest {
             messages: messages.to_vec(),
             max_output_tokens,
@@ -740,7 +844,7 @@ impl Pipeline {
                         None,
                     ))
                     .ok();
-                return Err(Blocked { reason, reply: None, unusable: false });
+                return Err(reason);
             }
         };
         let raw = resp.full_text();
@@ -751,24 +855,7 @@ impl Pipeline {
         if let Err(e) = self.logger.record(log) {
             eprintln!("[wyrtloom] the call could not be logged: {e}");
         }
-
-        // ── verify: parse structured JSON output (finding 008) ────────────────
-        match parse_llm_output(&raw) {
-            Ok(Reply::Done { result, files }) => Ok(Attempt::Done { result, files, raw }),
-            Ok(Reply::Delegate(parts)) => Ok(Attempt::Split { parts, raw }),
-            Ok(Reply::Use(calls)) => Ok(Attempt::Use { calls, raw }),
-            Ok(Reply::Blocked(reason)) => Err(Blocked { reason, reply: Some(raw), unusable: false }),
-            Err(parse_err) => {
-                if debug_enabled() {
-                    eprintln!("[wyrtloom] could not parse LLM output: {}", parse_err);
-                }
-                Err(Blocked {
-                    reason: format!("The model's reply could not be used: {parse_err}. The reply is in the call log."),
-                    reply: Some(raw),
-                    unusable: true,
-                })
-            }
-        }
+        Ok(raw)
     }
 
     /// Failing costs only the chance to continue the card later.
@@ -943,7 +1030,7 @@ mod tests {
     #[test]
     fn the_schema_offers_only_what_the_card_may_do() {
         for (files, split) in [(false, false), (true, false), (false, true), (true, true)] {
-            let text = reply_schema(files, split, None);
+            let text = reply_schema(files, split, None, false);
             let schema: Value = serde_json::from_str(&text).unwrap();
             let forms = schema["anyOf"].as_array().unwrap();
             assert_eq!(forms.len(), if split { 3 } else { 2 });
@@ -952,7 +1039,8 @@ mod tests {
             assert!(text.starts_with(r#"{"anyOf":[{"type":"object","properties":{"status":"#));
         }
         for (tools, forms) in [(0, 2), (8, 3)] {
-            let text = reply_schema(true, false, Some(tools));
+            let text = reply_schema(true, false, Some(tools), tools > 0);
+            assert_eq!(text.contains("\"explain\""), tools > 0);
             let schema: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(schema["anyOf"].as_array().unwrap().len(), forms);
             assert!(!text.contains("\"files\"") && text.contains("\"use\"") == (tools > 0));

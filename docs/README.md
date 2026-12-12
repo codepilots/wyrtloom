@@ -31,7 +31,7 @@ each component documents itself in its own repo (linked below).
 - **[delegation.md](delegation.md)** — cards that create cards
 - **[git-and-locks.md](git-and-locks.md)** — a Git branch per card, and file locks: how agents change files
 - **[agent-loop.md](agent-loop.md)** — several tools in one run: how agents look around, change files and correct themselves
-- **[checks.md](checks.md)** — running and judging a project's tests, and recording the result (being built for Python), with the
+- **[checks.md](checks.md)** — running and judging a project's tests, and recording the result, for Python so far, with the
   [research behind it](checks-research.md)
 - **[development.md](development.md)** — toolchain, repo layout, per-repo build/test, and the
   test-first / code-review / security-audit conventions.
@@ -57,6 +57,7 @@ Per the one-repo-per-implementation rule, each plugin and the dashboard document
 | Client auth (TOFU ed25519/P-256) | `wyrtloom-clientauth-tofu` | [README](https://github.com/codepilots/wyrtloom-clientauth-tofu) · [SECURITY](https://github.com/codepilots/wyrtloom-clientauth-tofu/blob/main/SECURITY.md) |
 | LLM provider (Nous Portal) | `wyrtloom-provider-nous` | [README](https://github.com/codepilots/wyrtloom-provider-nous) · [SECURITY](https://github.com/codepilots/wyrtloom-provider-nous/blob/main/SECURITY.md) |
 | LLM provider (local Hermes Agent) | `wyrtloom-provider-hermes` | [README](https://github.com/codepilots/wyrtloom-provider-hermes) · [SECURITY](https://github.com/codepilots/wyrtloom-provider-hermes/blob/main/SECURITY.md) |
+| Checks of Python projects | `wyrtloom-check-python` | [README](https://github.com/codepilots/wyrtloom-check-python) · [SECURITY](https://github.com/codepilots/wyrtloom-check-python/blob/main/SECURITY.md) |
 | Project files (Git branches) | `wyrtloom-workspace-git` | [README](https://github.com/codepilots/wyrtloom-workspace-git) · [SECURITY](https://github.com/codepilots/wyrtloom-workspace-git/blob/main/SECURITY.md) |
 
 In-tree v0.1 plugins (Ollama provider, SQLite kanban/logger, wasmtime sandbox, tokio bus, CLI

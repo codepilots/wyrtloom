@@ -2,6 +2,20 @@
 
 ---
 
+## Checking agents' work (2026-12-12)
+
+- **An agent's work on a Python project is checked before a person merges it**, if `[check]` is on. The tests run in a sandbox without
+  network. Small faults are planted in the changed lines to see whether a test notices. What is missing goes back to the agent,
+  and the card shows Good, Weak, Failing or Not checked. Design, set-up and security review: `docs/checks.md`.
+- **A fresh model call inspects changed code that no test runs**: is it needed, and could it do harm? It can only add warnings.
+- **The result is kept in the project**, in `docs/test-report.md` and `.json`, stamped, and written only by the host.
+- Work that fails, was not checked or may do harm needs a second click to merge.
+- New contract `wyrtloom.check`, new permission `allow_sandboxed_run`, new command `wyrtloom prepare PROJECT`, and new plugin
+  `wyrtloom-check-python`. `workspace::approve` takes a recorder and a confirmation.
+- The research behind it, with sources: `docs/checks-research.md`.
+
+---
+
 ## Continuing a card (2026-12-12)
 
 - **A card can go on from where it left off**, with optional guidance, however its run ended: done, merged, failed,

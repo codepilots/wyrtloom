@@ -1,3 +1,4 @@
+use crate::check::Checked;
 use crate::escalation::HumanResponse;
 use crate::provider::{Message, MessageRole};
 use crate::types::{ActorId, TaskId, Timestamp};
@@ -160,6 +161,9 @@ pub struct Proposal {
     pub commit: String,
     /// The agent's answer, which becomes the card's result.
     pub result: String,
+    /// What a check of that commit found. `None` if checks are off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<Checked>,
 }
 
 pub const MAX_PART_TITLE_BYTES: usize = 200;
