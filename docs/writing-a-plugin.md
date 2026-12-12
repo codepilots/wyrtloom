@@ -245,7 +245,7 @@ pub enum Capability {
   `Capability::FileWrite(".")` for a SQLite store that writes its DB,
   `Capability::Network("localhost")` for a local provider, `Shell`, `Git`, etc.
 
-Real manifests from the in-tree boot sequence (`src/main.rs`):
+The manifests `wyrtloom.toml` gives the in-tree plugins, as Rust values:
 
 ```rust
 // SQLite kanban: writes a DB file → Unsafe + FileWrite. Declares 0.2.0.
@@ -374,8 +374,11 @@ Run: `cargo test` in your plugin repo (see `docs/development.md`).
 
 ## 8. Registering a plugin
 
-Today, plugins are registered **programmatically** in the host's `main.rs` via
-the `Bootstrapper`:
+In the `wyrtloom` host, plugins are selected by **`wyrtloom.toml`**: add one entry to the
+catalog in `src/plugins.rs` and the matching `[[plugin]]` table. See
+[plugin-loading.md](./plugin-loading.md).
+
+Another host can use the `Bootstrapper` directly:
 
 ```rust
 let mut bootstrapper = wyrtloom_core::bootstrap::Bootstrapper::new();
@@ -411,10 +414,6 @@ plugin that declares capabilities, and security-verifies the manifest. Any
 failure halts boot with a logged `BootstrapError`. The concrete implementations
 are then instantiated (e.g. `SqliteKanbanBoard::open(...)`) and wired into the
 pipeline behind `Arc<dyn Trait>`.
-
-A declarative **`wyrtloom-config`** path (load manifests/instances from config
-rather than hand-wiring `main.rs`) is the intended evolution of this step; until
-it lands, register programmatically as above.
 
 ---
 
@@ -549,7 +548,7 @@ impl PersistenceProvider for MemoStore {
 ```
 
 Then add contract + security tests (`#[cfg(test)]`), and register the manifest
-in the host's `main.rs` as in §8 with
+with the host as in §8, using
 `implements: vec![("wyrtloom.persistence".into(), SemVer::new(0, 1, 0))]`,
 `class: PluginClass::Safe` and `capabilities: vec![]` (a pure in-memory store
 touches nothing, so it is Safe with no capabilities).

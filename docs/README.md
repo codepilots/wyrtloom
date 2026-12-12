@@ -22,6 +22,8 @@ each component documents itself in its own repo (linked below).
 - **[writing-a-plugin.md](writing-a-plugin.md)** — how to author a plugin in its own repo
   (conventions, the SQLite pattern, the manifest/capability model, security requirements,
   a worked skeleton).
+- **[plugin-loading.md](plugin-loading.md)** — how `wyrtloom.toml` selects plugins, what is checked
+  before they start, and the security review behind it.
 - **[development.md](development.md)** — toolchain, repo layout, per-repo build/test, and the
   test-first / code-review / security-audit conventions.
 

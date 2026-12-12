@@ -261,7 +261,7 @@ The `wyrtloom.kanban` contract is the worked example:
   overrides `list`. `0.2.0` is compatible with the `0.1.0` floor (same major, higher
   minor), so it loads.
 
-In `src/main.rs` the kanban plugin registers exactly this:
+The kanban plugin's `[[plugin]]` entry in `wyrtloom.toml` yields exactly this:
 
 ```rust
 PluginManifest {

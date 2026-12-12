@@ -145,13 +145,17 @@ You will see, in order:
    through the `parse → plan → execute → verify` pipeline, calling the LLM
    provider at the decision point and logging the call (tokens + cost).
 
+The plugins it loads are the `[[plugin]]` entries in `wyrtloom.toml`
+([plugin-loading.md](plugin-loading.md)).
+
 Useful environment variables for the demo (all optional):
 
 - `WYRTLOOM_KANBAN_DB` — path to a SQLite file for the Kanban board, so a
-  separate process (e.g. the dashboard) can observe the same board. Defaults to
-  in-memory.
-- `WYRTLOOM_LOGGER_DB` — path to a SQLite file for the call logger. Defaults to
-  in-memory.
+  separate process (e.g. the dashboard) can observe the same board. Used only when
+  `[storage] kanban_db` is unset; in-memory if neither is set. The directory must be
+  declared by the plugin's entry and allowed by `[security]`.
+- `WYRTLOOM_LOGGER_DB` — path to a SQLite file for the call logger, with the same
+  rules for `[storage] logger_db`.
 - `WYRTLOOM_INTERACTIVE` — when set, the pipeline uses the interactive CLI human
   escalation instead of the scripted "stop" escalation.
 - `WYRTLOOM_DEBUG` — when set, the pipeline echoes model-derived content (off by

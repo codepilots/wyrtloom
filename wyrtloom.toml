@@ -29,7 +29,48 @@ model    = "llama3.2:3b"
 kanban_db = "kanban.db"
 logger_db = "logger.db"
 
-# [[plugin]] entries mirror the plugin manifests currently registered in
-# src/main.rs. They are informational here for the dashboard; the demo binary
-# registers its plugins in code. Add entries as the runtime moves to
-# config-driven plugin loading.
+# ── Plugins ─────────────────────────────────────────────────────────────────
+# The host loads exactly the plugins enabled here, from those compiled into it.
+# Each entry restates what the plugin is and may do; boot stops if that does not
+# match the code, or asks for more than [security] allows. If you move a database
+# or point base_url elsewhere, update the capability here and the policy above.
+# See docs/plugin-loading.md.
+
+[[plugin]]
+name         = "plugin-kanban-sqlite"
+version      = "0.2.0"
+class        = "unsafe"
+implements   = [{ contract = "wyrtloom.kanban", version = "0.2.0" }]
+capabilities = [{ kind = "file_write", target = "." }]
+
+[[plugin]]
+name         = "plugin-provider-ollama"
+version      = "0.1.0"
+class        = "unsafe"
+implements   = [{ contract = "wyrtloom.provider", version = "0.1.0" }]
+capabilities = [{ kind = "network", target = "localhost" }]
+
+[[plugin]]
+name         = "plugin-logger-sqlite"
+version      = "0.1.0"
+class        = "unsafe"
+implements   = [{ contract = "wyrtloom.logger", version = "0.1.0" }]
+capabilities = [{ kind = "file_write", target = "." }]
+
+[[plugin]]
+name       = "plugin-sandbox-wasmtime"
+version    = "0.1.0"
+class      = "safe"
+implements = [{ contract = "wyrtloom.sandbox", version = "0.1.0" }]
+
+[[plugin]]
+name       = "plugin-escalation-cli"
+version    = "0.1.0"
+class      = "safe"
+implements = [{ contract = "wyrtloom.escalation", version = "0.1.0" }]
+
+[[plugin]]
+name       = "plugin-bus-tokio"
+version    = "0.1.0"
+class      = "safe"
+implements = [{ contract = "wyrtloom.bus", version = "0.1.0" }]

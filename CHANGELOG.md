@@ -2,6 +2,27 @@
 
 ---
 
+## Config-driven plugin loading (2026-12-12)
+
+- **The host loads the plugins `wyrtloom.toml` enables**, from a catalog compiled into it
+  (`src/plugins.rs`). The config selects plugins; it cannot supply code. Design and security
+  review: `docs/plugin-loading.md`.
+- **Declared capabilities are checked against real use.** They are derived from the actual
+  database directory and provider host. Previously the manifests were constants, so a database
+  outside `.` or a remote `https` provider passed the security gate unnoticed.
+- Boot is refused for an unknown, misdescribed, duplicate or missing plugin, for a `[provider]
+  name` that is not the loaded provider, and for `[plugin.settings]`, which would be ignored.
+- Nothing is constructed until every plugin is verified.
+- The config is loaded once, and a bad one is no longer silently ignored when opening databases.
+- Call logs now record the provider name from `[provider]`.
+
+**Behaviour change:** a custom `WYRTLOOM_CONFIG` file needs `[[plugin]]` entries (copy them from
+the shipped `wyrtloom.toml`), and a database elsewhere must be declared and allowed.
+
+Tests: 376 across the workspace, all green (16 new).
+
+---
+
 ## SQLite `file:` URIs refused (2026-12-12)
 
 - **Fix — path traversal through URI names.** `storage::validate_db_path` accepted
