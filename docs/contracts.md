@@ -58,8 +58,8 @@ The contract ids and their v0.1 floor versions come from
 ## 1. `KanbanBoard` — `wyrtloom.kanban`
 
 - **Contract id / version:** `wyrtloom.kanban` — floor `0.1.0`; `plugin-kanban-sqlite`
-  **declares `0.3.0`** (`0.2.0` added the defaulted `list`; `0.3.0` added run requests
-  and stored results).
+  **declares `0.4.0`** (`0.2.0` added the defaulted `list`; `0.3.0` run requests and stored
+  results; `0.4.0` questions and answers).
 - **Source:** `kanban.rs`
 - **Implemented by:** `plugin-kanban-sqlite`
 
@@ -102,6 +102,17 @@ pub trait KanbanBoard: Send + Sync {
     /// Store the result and move the task to `Done` together.
     fn complete(&self, id: TaskId, actor: ActorId, note: String, result: String)
         -> Result<(), KanbanError>;
+
+    // Contract v0.4.0, all defaulted. See blocked-agent-replies.md.
+
+    /// Block a running task with a question, keeping its conversation.
+    fn ask(&self, id: TaskId, actor: ActorId, question: Question, checkpoint: Checkpoint)
+        -> Result<(), KanbanError>;
+    /// Answer the open question: continue, skip or stop.
+    fn answer(&self, id: TaskId, question: Uuid, actor: ActorId, answer: HumanResponse)
+        -> Result<(), KanbanError>;
+    /// The conversation an answered task resumes.
+    fn checkpoint(&self, id: TaskId) -> Result<Option<Checkpoint>, KanbanError>;
 }
 ```
 
@@ -122,6 +133,7 @@ pub struct Task {
     pub prompt: Option<String>,   // None: the title
     pub result: Option<String>,
     pub run_requested: bool,
+    pub question: Option<Question>,   // a blocked agent waiting for an answer
 }
 
 pub struct NewTask { pub title: String, pub actor: ActorId, pub depends_on: Vec<TaskId> }

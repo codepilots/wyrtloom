@@ -121,7 +121,7 @@ struct Builtin {
 static CATALOG: &[Builtin] = &[
     Builtin {
         name: "plugin-kanban-sqlite",
-        version: (0, 3, 0),
+        version: (0, 4, 0),
         class: PluginClass::Unsafe,
         has_settings: false,
         needs: |w, _| db_needs(&w.kanban_db),
@@ -182,12 +182,11 @@ static CATALOG: &[Builtin] = &[
         has_settings: false,
         needs: |_, _| Ok(vec![]),
         construct: Construct::Escalation(|w| {
-            Ok(match (w.interactive, w.mode) {
-                (true, _) => Arc::new(CliEscalation::new()),
-                (false, Mode::Demo) => Arc::new(ScriptedEscalation::stop()),
-                // Not an option the pipeline knows, so it leaves the task blocked
-                // with the agent's reason, for someone to request again.
-                (false, Mode::Serve) => Arc::new(ScriptedEscalation::chose("leave-blocked")),
+            // When serving, only the terminal one is used: see `serve` in main.rs.
+            Ok(if w.interactive {
+                Arc::new(CliEscalation::new())
+            } else {
+                Arc::new(ScriptedEscalation::stop())
             })
         }),
     },
@@ -517,8 +516,8 @@ mod tests {
 
     #[test]
     fn misdescribing_a_plugin_is_refused() {
-        let version = edited("version      = \"0.3.0\"", "version = \"0.2.0\"");
-        assert_refused(&version, &in_memory(&version), "version must be 0.3.0");
+        let version = edited("version      = \"0.4.0\"", "version = \"0.3.0\"");
+        assert_refused(&version, &in_memory(&version), "version must be 0.4.0");
 
         // "safe" skips the capability gate, so this is the lie that matters.
         let class = edited(

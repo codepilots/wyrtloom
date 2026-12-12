@@ -16,10 +16,12 @@
 use std::sync::Arc;
 
 use crate::escalation::{ActionOption, Escalation, HumanEscalation, HumanResponse};
-use crate::kanban::{BlockReason, BlockedBy, KanbanBoard, NewTask, TaskState};
+use crate::kanban::{
+    BlockReason, BlockedBy, Checkpoint, KanbanBoard, NewTask, Question, TaskState, MAX_ANSWER_BYTES,
+};
 use crate::logger::{CallLog, CallLogger, CallOutcome};
 use crate::profile::TaskProfile;
-use crate::provider::{GenerationRequest, LlmProvider, Message, MessageRole};
+use crate::provider::{GenerationRequest, LlmProvider, Message};
 use crate::types::{ActorId, TaskId, Timestamp};
 
 /// Most LLM attempts one run may make, however often the human asks for a retry.
@@ -29,7 +31,7 @@ pub struct Pipeline {
     pub kanban:     Arc<dyn KanbanBoard>,
     pub provider:   Arc<dyn LlmProvider>,
     pub logger:     Arc<dyn CallLogger>,
-    pub escalation: Arc<dyn HumanEscalation>,
+    pub escalation: EscalationMode,
     pub profile:    TaskProfile,
     pub agent_id:   ActorId,
 }
@@ -91,21 +93,26 @@ enum Decision {
     Retry { guidance: Option<String> },
 }
 
-/// Extend the conversation with the model's blocked reply and the human's answer
-/// to it. The reply stays in the assistant role so that model output is never
-/// presented as human instruction. With no reply to answer, the guidance joins
-/// the last user message, since some providers reject two in a row.
-fn add_guidance(messages: &mut Vec<Message>, reply: Option<String>, guidance: String) {
-    let reply = reply.filter(|r| !r.trim().is_empty());
-    match (reply, messages.last_mut()) {
-        (None, Some(last)) if last.role == MessageRole::User => {
-            last.content = format!("{}\n\n{}", last.content, guidance);
+/// What to do when the agent is blocked.
+pub enum EscalationMode {
+    /// Ask now and wait for the answer.
+    Ask(Arc<dyn HumanEscalation>),
+    /// Leave the question and the conversation on the board and end the run. An
+    /// answer queues the task again, and the run goes on from there.
+    Save,
+}
+
+/// Model text made fit to show a person: no control characters (finding 007),
+/// and at most [`MAX_ANSWER_BYTES`] long.
+fn displayable(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')) {
+        if out.len() + c.len_utf8() > MAX_ANSWER_BYTES {
+            break;
         }
-        (reply, _) => {
-            messages.extend(reply.map(Message::assistant));
-            messages.push(Message::user(guidance));
-        }
+        out.push(c);
     }
+    out
 }
 
 impl Pipeline {
@@ -180,6 +187,8 @@ impl Pipeline {
             eprintln!("[wyrtloom] claim failed: {}", e);
             return PipelineOutcome::Blocked { task_id, reason: format!("claim failed: {}", e) };
         }
+        // Starting the task drops any saved conversation, so read it first.
+        let saved = self.kanban.checkpoint(task_id);
         if let Err(e) = self.kanban.transition(task_id, TaskState::Running, self.agent_id.clone(), None)
         {
             eprintln!("[wyrtloom] running transition failed: {}", e);
@@ -189,27 +198,40 @@ impl Pipeline {
 
         // ── execute + verify, again if the human asks for a retry ─────────────
         // ── plan: build a profile-scoped prompt ──────────────────────────────
-        let mut messages =
-            vec![Message::system(&self.profile.system_prompt), Message::user(user_prompt)];
-        let mut attempt = 1;
+        let mut run = match saved {
+            Ok(None) => Checkpoint::new(user_prompt),
+            Ok(Some(saved)) if saved.is_resumable() && saved.attempts < MAX_ATTEMPTS => saved,
+            // Starting over would not be what the person who answered asked for.
+            _ => {
+                let reason = "the saved conversation could not be read; run the task again";
+                return self.record_blocked(task_id, reason.into());
+            }
+        };
         loop {
-            let Blocked { reason, reply } = match self.attempt(task_id, &messages) {
+            let mut messages = vec![Message::system(&self.profile.system_prompt)];
+            messages.extend(run.turns.iter().cloned());
+            run.attempts += 1;
+            let reason = match self.attempt(task_id, &messages) {
                 Ok(result) => return self.finish(task_id, "completed", result),
-                Err(blocked) => blocked,
+                Err(Blocked { reason, reply }) => {
+                    run.reply = reply;
+                    reason
+                }
             };
             if debug_enabled() {
                 eprintln!("[wyrtloom] agent blocked: {}", reason);
             }
-            match self.handle_blocked(task_id, title, reason, attempt < MAX_ATTEMPTS) {
+            let can_retry = run.attempts < MAX_ATTEMPTS;
+            let escalation = match &self.escalation {
+                EscalationMode::Ask(escalation) => escalation,
+                EscalationMode::Save => return self.save_question(task_id, reason, can_retry, run),
+            };
+            match self.handle_blocked(escalation.as_ref(), task_id, title, reason, can_retry) {
                 Decision::Finished(outcome) => return outcome,
-                Decision::Retry { guidance } => {
-                    if let Some(text) = guidance {
-                        add_guidance(&mut messages, reply, text);
-                    }
-                    attempt += 1;
-                }
+                Decision::Retry { guidance: Some(text) } => run.add_guidance(&text),
+                Decision::Retry { guidance: None } => {}
             }
-            eprintln!("[wyrtloom] task {} retry ({}/{})", task_id, attempt, MAX_ATTEMPTS);
+            eprintln!("[wyrtloom] task {} retry ({}/{})", task_id, run.attempts + 1, MAX_ATTEMPTS);
         }
     }
 
@@ -276,21 +298,42 @@ impl Pipeline {
         PipelineOutcome::Done { task_id, result }
     }
 
+    /// Leave the question on the board for someone to answer later.
+    fn save_question(
+        &self,
+        task_id: TaskId,
+        reason: String,
+        can_retry: bool,
+        run: Checkpoint,
+    ) -> PipelineOutcome {
+        let reason = displayable(&reason);
+        let question = Question {
+            id: uuid::Uuid::new_v4(),
+            reason: reason.clone(),
+            can_retry,
+            asked_at: Timestamp::now(),
+        };
+        if let Err(e) = self.kanban.ask(task_id, self.agent_id.clone(), question, run) {
+            eprintln!("[wyrtloom] could not save the question: {}", e);
+            return self.record_blocked(task_id, reason);
+        }
+        eprintln!("[wyrtloom] task {} blocked, waiting for an answer", task_id);
+        PipelineOutcome::Blocked { task_id, reason }
+    }
+
     /// Ask the human how to proceed. Choosing "retry" runs the agent again as is;
     /// free text runs it again with the text as guidance. Both are honoured only
     /// while `can_retry`; after that, and for blank text, the task is blocked.
     fn handle_blocked(
         &self,
+        escalation: &dyn HumanEscalation,
         task_id: TaskId,
         title: &str,
         reason: String,
         can_retry: bool,
     ) -> Decision {
         // Sanitize reason before displaying to human (finding 007 carried through).
-        let safe_reason: String = reason
-            .chars()
-            .filter(|&c| !c.is_control() || c == '\n' || c == '\r' || c == '\t')
-            .collect();
+        let safe_reason = displayable(&reason);
 
         let mut options = vec![];
         if can_retry {
@@ -306,7 +349,7 @@ impl Pipeline {
             description: Some("Mark done and move on".into()),
         });
 
-        let escalation = Escalation {
+        let question = Escalation {
             task: task_id,
             prompt: format!(
                 "Agent is blocked on task '{}'.\nReason: {}\n\nHow should we proceed? {}",
@@ -321,7 +364,7 @@ impl Pipeline {
             options,
         };
 
-        Decision::Finished(match self.escalation.escalate(escalation) {
+        Decision::Finished(match escalation.escalate(question) {
             Ok(HumanResponse::Chose(ref id)) if id == "retry" && can_retry => {
                 return Decision::Retry { guidance: None }
             }

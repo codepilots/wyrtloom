@@ -1,3 +1,5 @@
+use crate::escalation::HumanResponse;
+use crate::provider::{Message, MessageRole};
 use crate::types::{ActorId, TaskId, Timestamp};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -59,6 +61,96 @@ pub struct Task {
     /// Whether a requested run is waiting for the worker.
     #[serde(default)]
     pub run_requested: bool,
+    /// What a blocked agent is waiting to be told, if anything.
+    #[serde(default)]
+    pub question: Option<Question>,
+}
+
+/// Longest guidance a person may give, and longest question kept, in bytes.
+pub const MAX_ANSWER_BYTES: usize = 8 * 1024;
+
+/// A blocked agent's question. The text is the model's, so show it as plain text.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Question {
+    /// Named by an answer, so that a late one cannot hit a newer question.
+    pub id: uuid::Uuid,
+    pub reason: String,
+    /// Whether the run may still call the LLM again.
+    pub can_retry: bool,
+    pub asked_at: Timestamp,
+}
+
+impl Question {
+    pub fn block_reason(&self) -> BlockReason {
+        BlockReason {
+            reason: self.reason.clone(),
+            blocked_by: BlockedBy::Human("human:operator".into()),
+        }
+    }
+
+    /// Whether `answer` is one this question accepts. Boards call this.
+    pub fn check(&self, answer: &HumanResponse) -> Result<(), KanbanError> {
+        let retries = match answer {
+            HumanResponse::FreeText(text) if text.trim().is_empty() => {
+                return Err(KanbanError::InvalidAnswer("guidance is empty"))
+            }
+            HumanResponse::FreeText(text) if text.len() > MAX_ANSWER_BYTES => {
+                return Err(KanbanError::InvalidAnswer("guidance is too long"))
+            }
+            HumanResponse::FreeText(_) => true,
+            HumanResponse::Chose(id) if id == "retry" => true,
+            HumanResponse::Chose(id) if id == "skip" => false,
+            HumanResponse::Chose(_) => return Err(KanbanError::InvalidAnswer("unknown choice")),
+            HumanResponse::Stop => false,
+        };
+        if retries && !self.can_retry {
+            return Err(KanbanError::NoRetriesLeft);
+        }
+        Ok(())
+    }
+}
+
+/// A run's conversation, kept while its question waits for an answer. It leaves
+/// out the system prompt, which must always come from the current profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Checkpoint {
+    /// What was sent: user and assistant messages only.
+    pub turns: Vec<Message>,
+    /// The model's reply to them. `None` if the call failed.
+    pub reply: Option<String>,
+    /// LLM calls made so far in this run.
+    pub attempts: u32,
+}
+
+impl Checkpoint {
+    pub fn new(prompt: &str) -> Self {
+        Self { turns: vec![Message::user(prompt)], reply: None, attempts: 0 }
+    }
+
+    /// Extend the conversation with the model's blocked reply and the human's
+    /// answer to it. The reply stays in the assistant role so that model output is
+    /// never presented as human instruction. With no reply to answer, the guidance
+    /// joins the last user message, since some providers reject two in a row.
+    pub fn add_guidance(&mut self, guidance: &str) {
+        let guidance = guidance.trim();
+        let reply = self.reply.take().filter(|r| !r.trim().is_empty());
+        match (reply, self.turns.last_mut()) {
+            (None, Some(last)) if last.role == MessageRole::User => {
+                last.content = format!("{}\n\n{}", last.content, guidance);
+            }
+            (reply, _) => {
+                self.turns.extend(reply.map(Message::assistant));
+                self.turns.push(Message::user(guidance));
+            }
+        }
+    }
+
+    /// Whether this can be resumed. It may have been edited in storage, and must
+    /// not be able to bring in a system prompt of its own.
+    pub fn is_resumable(&self) -> bool {
+        self.turns.last().is_some_and(|m| m.role == MessageRole::User)
+            && self.turns.iter().all(|m| m.role != MessageRole::System)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +182,12 @@ pub enum KanbanError {
     AlreadyClaimed,
     #[error("a block reason is required for this transition")]
     BlockReasonRequired,
+    #[error("that question is no longer open")]
+    QuestionClosed,
+    #[error("the run has no retries left")]
+    NoRetriesLeft,
+    #[error("invalid answer: {0}")]
+    InvalidAnswer(&'static str),
     #[error("task not found: {0}")]
     NotFound(TaskId),
     #[error("storage error: {0}")]
@@ -182,6 +280,46 @@ pub trait KanbanBoard: Send + Sync {
     ) -> Result<(), KanbanError> {
         let _ = result;
         self.transition(id, TaskState::Done, actor, Some(note))
+    }
+
+    /// Move a `Running` task to `Blocked` with a question for a person, keeping
+    /// the run's conversation, atomically (added in contract v0.4.0).
+    ///
+    /// Both lapse when the task is next moved or a fresh run is requested. The
+    /// default only blocks, so boards that cannot keep a question still work.
+    fn ask(
+        &self,
+        id: TaskId,
+        actor: ActorId,
+        question: Question,
+        checkpoint: Checkpoint,
+    ) -> Result<(), KanbanError> {
+        let _ = checkpoint;
+        self.block(id, actor, question.block_reason())
+    }
+
+    /// Answer the open question `question` (v0.4.0), atomically.
+    ///
+    /// Guidance and "retry" queue the task for [`next_run`](Self::next_run) with
+    /// its conversation; "skip" moves it to `Done`; stopping leaves it `Blocked`.
+    /// The history records the answer. If `question` is not the open one, or it
+    /// does not [accept](Question::check) the answer, nothing changes.
+    fn answer(
+        &self,
+        id: TaskId,
+        question: uuid::Uuid,
+        actor: ActorId,
+        answer: HumanResponse,
+    ) -> Result<(), KanbanError> {
+        let _ = (id, question, actor, answer);
+        Err(KanbanError::Storage("answers not supported by this board".into()))
+    }
+
+    /// The conversation an answered task resumes (v0.4.0). `None` for a fresh run.
+    /// Starting the task drops it, so read it first.
+    fn checkpoint(&self, id: TaskId) -> Result<Option<Checkpoint>, KanbanError> {
+        let _ = id;
+        Ok(None)
     }
 }
 

@@ -20,6 +20,7 @@ impl Worker {
     /// Block the tasks an earlier worker with this agent id left `Running`, and
     /// return how many there were. They are not run again: whatever interrupted
     /// them might happen again, and their LLM call may already have been billed.
+    /// Tasks it had claimed but not started go back to `Backlog`.
     ///
     /// The caller must make sure that no such worker is still alive, or its
     /// current task will be taken for an abandoned one.
@@ -41,6 +42,17 @@ impl Worker {
                 )?;
                 recovered += 1;
             }
+        }
+        // Claimed but never started: the claim would hide it from `next_run` for ever.
+        let ready = TaskQuery {
+            states: Some(vec![TaskState::Ready]),
+            actor: Some(agent.clone()),
+            ..Default::default()
+        };
+        for task in board.list(&ready)? {
+            let reason = "interrupted: the runtime stopped before this task started".to_string();
+            board.transition(task.id, TaskState::Backlog, agent.clone(), Some(reason))?;
+            recovered += 1;
         }
         Ok(recovered)
     }

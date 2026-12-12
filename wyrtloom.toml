@@ -37,9 +37,9 @@ logger_db = "logger.db"
 
 [[plugin]]
 name         = "plugin-kanban-sqlite"
-version      = "0.3.0"
+version      = "0.4.0"
 class        = "unsafe"
-implements   = [{ contract = "wyrtloom.kanban", version = "0.3.0" }]
+implements   = [{ contract = "wyrtloom.kanban", version = "0.4.0" }]
 capabilities = [{ kind = "file_write", target = "." }]
 
 # Exactly one provider may be enabled. To use Nous instead of Ollama:

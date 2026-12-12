@@ -2,6 +2,21 @@
 
 ---
 
+## Answering a blocked agent (2026-12-12)
+
+- **A blocked agent's question is saved on the board with its conversation**, and an answer from
+  the dashboard continues it. Nothing waits: other tasks run meanwhile, and the question survives a
+  restart. Design and security review: `docs/blocked-agent-replies.md`.
+- **Board contract 0.4.0**: `ask`, `answer` and `checkpoint`. Existing databases migrate in place.
+- The limit of 3 LLM calls per run counts across answers.
+- `Pipeline::escalation` is now an `EscalationMode`: ask now, or save the question.
+- **Fix:** a task claimed just before a crash was stuck in `Ready` for good. It now goes back to
+  `Backlog` at the next start.
+
+**Behaviour change:** a custom config must say version `0.4.0` for `plugin-kanban-sqlite`.
+
+---
+
 ## `wyrtloom serve` and the dashboard as a plugin (2026-12-12)
 
 - **`wyrtloom serve` is a long-running runtime** that runs the tasks people request. Design and

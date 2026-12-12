@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use plugins::{Mode, Plugins, Wiring};
 use wyrtloom_core::frontend::{CoreHandles, ReadOnlyLog};
-use wyrtloom_core::pipeline::{Pipeline, PipelineOutcome};
+use wyrtloom_core::pipeline::{EscalationMode, Pipeline, PipelineOutcome};
 use wyrtloom_core::profile::TaskProfile;
 use wyrtloom_core::sandbox::{ResourceLimits, SafeModule};
 use wyrtloom_core::worker::Worker;
@@ -57,26 +57,31 @@ fn main() -> anyhow::Result<()> {
 
     match mode {
         Mode::Demo => demo(plugins, profile),
-        Mode::Serve => serve(plugins, profile, wiring.config_path),
+        Mode::Serve => serve(plugins, profile, wiring),
     }
 }
 
 /// Run requested tasks, and the frontend if there is one, until either stops.
 /// Neither should, so returning at all is an error.
-fn serve(plugins: Plugins, profile: TaskProfile, config_path: String) -> anyhow::Result<()> {
+fn serve(plugins: Plugins, profile: TaskProfile, wiring: Wiring) -> anyhow::Result<()> {
     // Keep the single-worker lock until the process ends.
     let _lock = plugins.lock;
     let core = CoreHandles {
         board: plugins.kanban.clone(),
         calls: Arc::new(ReadOnlyLog::new(plugins.logger.clone())),
-        config_path,
+        config_path: wiring.config_path,
     };
     let worker = Worker {
         pipeline: Pipeline {
             kanban: plugins.kanban,
             provider: plugins.provider,
             logger: plugins.logger,
-            escalation: plugins.escalation,
+            escalation: if wiring.interactive {
+                EscalationMode::Ask(plugins.escalation)
+            } else {
+                // Waiting here would hold up every other task.
+                EscalationMode::Save
+            },
             profile,
             // Distinct from the demo's id, so recovery never touches its tasks.
             agent_id: "agent:wyrtloom-worker".into(),
@@ -152,7 +157,7 @@ fn demo(plugins: Plugins, profile: TaskProfile) -> anyhow::Result<()> {
         kanban:     plugins.kanban,
         provider:   plugins.provider,
         logger:     plugins.logger,
-        escalation: plugins.escalation,
+        escalation: EscalationMode::Ask(plugins.escalation),
         profile,
         agent_id:   "agent:wyrtloom-v01".into(),
     };

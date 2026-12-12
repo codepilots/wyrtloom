@@ -22,21 +22,22 @@ and records what people ask for. It never runs an agent and never opens the core
 2. The worker polls `next_run()`, which returns the oldest requested task that is `Ready` and
    unclaimed. It does not consume the request.
 3. `Pipeline::execute` claims the task and runs it. Leaving `Ready` is what clears the request, so
-   a crash before that point loses nothing, and a person moving the task away cancels it.
+   a crash before the claim loses nothing, and a person moving the task away cancels it.
 4. `KanbanBoard::complete` stores the result and moves the task to `Done` together.
 
 Only tasks with a request are run. A task that merely sits in `Ready` is left alone, so starting the
 runtime on an existing board never spends money by itself.
 
-A blocked task stays `Blocked` with the agent's reason. Requesting it again, with a new prompt if
-wanted, runs it again.
+A blocked task stays `Blocked` with the agent's question. An answer continues the conversation
+([blocked-agent-replies.md](blocked-agent-replies.md)); requesting a run starts over.
 
 ## After a crash
 
 A task the worker left `Running` is moved to `Blocked` at the next start, with the reason
 "interrupted". It is not re-run automatically: a task that brings the worker down would do so again
 each time, and a half-finished call may already have been billed. The worker only touches tasks it
-started itself, told by its agent id in the history.
+started itself, told by its agent id in the history. A task it had claimed but not yet started goes
+back to `Backlog`.
 
 That is safe only with one worker per board, so `serve` holds an exclusive lock on
 `<kanban_db>.worker.lock` and refuses to start if another process has it. The operating system
@@ -70,4 +71,3 @@ exits with an error rather than carrying on half alive.
 - The dashboard keeps its own users, sessions and audit chain. The host's boot decisions are
   not in that chain.
 - One task runs at a time.
-- A blocked agent cannot yet ask a person mid-run from the dashboard.

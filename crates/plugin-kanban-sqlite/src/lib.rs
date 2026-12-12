@@ -11,9 +11,10 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use std::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
+use wyrtloom_core::escalation::HumanResponse;
 use wyrtloom_core::kanban::{
-    BlockReason, is_legal_transition, KanbanBoard, KanbanError, NewTask, StateChange,
-    Task, TaskQuery, TaskState,
+    is_legal_transition, BlockReason, BlockedBy, Checkpoint, KanbanBoard, KanbanError, NewTask,
+    Question, StateChange, Task, TaskQuery, TaskState,
 };
 use wyrtloom_core::storage::validate_db_path;
 use wyrtloom_core::types::{ActorId, TaskId, Timestamp};
@@ -70,7 +71,7 @@ impl SqliteKanbanBoard {
             );",
         )?;
         // Columns added after the first release, for boards created before them.
-        for column in ["prompt", "result", "run_requested_at"] {
+        for column in ["prompt", "result", "run_requested_at", "question", "checkpoint"] {
             let exists: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name = ?1)",
                 params![column],
@@ -252,7 +253,7 @@ impl KanbanBoard for SqliteKanbanBoard {
             }
             // A repeated request keeps its place in the queue.
             conn.execute(
-                "UPDATE tasks SET prompt = ?1, result = NULL,
+                "UPDATE tasks SET prompt = ?1, result = NULL, question = NULL, checkpoint = NULL,
                         run_requested_at = COALESCE(run_requested_at, ?2)
                  WHERE id = ?3",
                 params![prompt, Timestamp::now().0.to_rfc3339(), id.to_string()],
@@ -299,6 +300,131 @@ impl KanbanBoard for SqliteKanbanBoard {
             Ok(())
         })
     }
+
+    fn ask(
+        &self,
+        id: TaskId,
+        actor: ActorId,
+        question: Question,
+        checkpoint: Checkpoint,
+    ) -> Result<(), KanbanError> {
+        self.in_transaction(|conn| {
+            block_inner(conn, id, actor, question.block_reason())?;
+            conn.execute(
+                "UPDATE tasks SET question = ?1, checkpoint = ?2 WHERE id = ?3",
+                params![to_json(&question)?, to_json(&checkpoint)?, id.to_string()],
+            )
+            .map_err(|e| KanbanError::Storage(format!("question (code {})", sqlite_code(&e))))?;
+            Ok(())
+        })
+    }
+
+    fn answer(
+        &self,
+        id: TaskId,
+        question: Uuid,
+        actor: ActorId,
+        answer: HumanResponse,
+    ) -> Result<(), KanbanError> {
+        self.in_transaction(|conn| {
+            let open = get_inner(conn, id)?.question.filter(|q| q.id == question);
+            open.ok_or(KanbanError::QuestionClosed)?.check(&answer)?;
+            let storage =
+                |e: rusqlite::Error| KanbanError::Storage(format!("answer (code {})", sqlite_code(&e)));
+
+            let guidance = match answer {
+                HumanResponse::Stop => {
+                    let reason = BlockReason {
+                        reason: "stopped by human".into(),
+                        blocked_by: BlockedBy::Human(actor.clone()),
+                    };
+                    conn.execute(
+                        "UPDATE tasks SET block_reason = ?1, question = NULL, checkpoint = NULL
+                         WHERE id = ?2",
+                        params![to_json(&reason)?, id.to_string()],
+                    )
+                    .map_err(storage)?;
+                    let blocked = TaskState::Blocked;
+                    return record(conn, id, &blocked, &blocked, actor, Some(reason.reason));
+                }
+                HumanResponse::Chose(choice) if choice == "skip" => {
+                    let note = "skipped by human".to_string();
+                    transition_inner(conn, id, TaskState::Done, actor, Some(note.clone()))?;
+                    conn.execute(
+                        "UPDATE tasks SET result = ?1 WHERE id = ?2",
+                        params![note, id.to_string()],
+                    )
+                    .map_err(storage)?;
+                    return Ok(());
+                }
+                HumanResponse::FreeText(text) => Some(text),
+                HumanResponse::Chose(_) => None,
+            };
+
+            // Moving the task drops the conversation, so take it out and put it back.
+            let mut checkpoint = checkpoint_inner(conn, id)?.ok_or(KanbanError::QuestionClosed)?;
+            let note = match &guidance {
+                Some(text) => {
+                    checkpoint.add_guidance(text);
+                    format!("answered: {}", text.trim())
+                }
+                None => "answered: retry".into(),
+            };
+            transition_inner(conn, id, TaskState::Todo, actor.clone(), Some(note))?;
+            transition_inner(conn, id, TaskState::Ready, actor, Some("run resumed".into()))?;
+            conn.execute(
+                "UPDATE tasks SET checkpoint = ?1, run_requested_at = ?2 WHERE id = ?3",
+                params![to_json(&checkpoint)?, Timestamp::now().0.to_rfc3339(), id.to_string()],
+            )
+            .map_err(storage)?;
+            Ok(())
+        })
+    }
+
+    fn checkpoint(&self, id: TaskId) -> Result<Option<Checkpoint>, KanbanError> {
+        checkpoint_inner(&*self.lock()?, id)
+    }
+}
+
+fn to_json(value: &impl serde::Serialize) -> Result<String, KanbanError> {
+    serde_json::to_string(value).map_err(|_| KanbanError::Storage("serialisation failed".into()))
+}
+
+fn checkpoint_inner(conn: &Connection, id: TaskId) -> Result<Option<Checkpoint>, KanbanError> {
+    let json: Option<String> = conn
+        .query_row("SELECT checkpoint FROM tasks WHERE id = ?1", params![id.to_string()], |r| r.get(0))
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => KanbanError::NotFound(id),
+            e => KanbanError::Storage(format!("checkpoint (code {})", sqlite_code(&e))),
+        })?;
+    json.map(|s| serde_json::from_str(&s))
+        .transpose()
+        .map_err(|_| KanbanError::Storage("integrity error: malformed checkpoint".into()))
+}
+
+/// Append to the task's history.
+fn record(
+    conn: &Connection,
+    id: TaskId,
+    from: &TaskState,
+    to: &TaskState,
+    actor: ActorId,
+    reason: Option<String>,
+) -> Result<(), KanbanError> {
+    conn.execute(
+        "INSERT INTO history (task_id, from_state, to_state, actor, at, reason)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            id.to_string(),
+            format!("{from:?}"),
+            format!("{to:?}"),
+            actor,
+            Timestamp::now().0.to_rfc3339(),
+            reason,
+        ],
+    )
+    .map_err(|e| KanbanError::Storage(format!("history insert (code {})", sqlite_code(&e))))?;
+    Ok(())
 }
 
 fn transition_inner(
@@ -326,26 +452,14 @@ fn transition_inner(
 
     conn.execute(
         // Any move ends a pending run request and whatever the task was blocked on.
-        "UPDATE tasks SET state = ?1, actor = NULL, block_reason = NULL, run_requested_at = NULL
+        "UPDATE tasks SET state = ?1, actor = NULL, block_reason = NULL, run_requested_at = NULL,
+                          question = NULL, checkpoint = NULL
          WHERE id = ?2",
         params![format!("{:?}", to), id.to_string()],
     )
     .map_err(|e| KanbanError::Storage(format!("update failed (code {})", sqlite_code(&e))))?;
 
-    conn.execute(
-        "INSERT INTO history (task_id, from_state, to_state, actor, at, reason)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            id.to_string(),
-            format!("{:?}", task.state),
-            format!("{:?}", to),
-            actor,
-            Timestamp::now().0.to_rfc3339(),
-            reason,
-        ],
-    )
-    .map_err(|e| KanbanError::Storage(format!("history insert (code {})", sqlite_code(&e))))?;
-    Ok(())
+    record(conn, id, &task.state, &to, actor, reason)
 }
 
 fn block_inner(
@@ -368,39 +482,27 @@ fn block_inner(
         params![reason_json, id.to_string()],
     )
     .map_err(|e| KanbanError::Storage(format!("block update (code {})", sqlite_code(&e))))?;
-    conn.execute(
-        "INSERT INTO history (task_id, from_state, to_state, actor, at, reason)
-         VALUES (?1, ?2, 'Blocked', ?3, ?4, ?5)",
-        params![
-            id.to_string(),
-            format!("{:?}", task.state),
-            actor,
-            Timestamp::now().0.to_rfc3339(),
-            reason.reason,
-        ],
-    )
-    .map_err(|e| KanbanError::Storage(format!("history insert (code {})", sqlite_code(&e))))?;
-    Ok(())
+    record(conn, id, &task.state, &TaskState::Blocked, actor, Some(reason.reason))
 }
 
 fn get_inner(conn: &Connection, id: TaskId) -> Result<Task, KanbanError> {
     #[allow(clippy::type_complexity)]
     let (
         title, state_str, actor, depends_json, block_json, created_at_str, prompt, result,
-        run_requested,
+        run_requested, question_json,
     ): (
         String, String, Option<String>, String, Option<String>, String, Option<String>,
-        Option<String>, bool,
+        Option<String>, bool, Option<String>,
     ) = conn
         .query_row(
             "SELECT title, state, actor, depends_on, block_reason, created_at, prompt, result,
-                    run_requested_at IS NOT NULL
+                    run_requested_at IS NOT NULL, question
              FROM tasks WHERE id = ?1",
             params![id.to_string()],
             |row| {
                 Ok((
                     row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?,
-                    row.get(6)?, row.get(7)?, row.get(8)?,
+                    row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?,
                 ))
             },
         )
@@ -421,6 +523,12 @@ fn get_inner(conn: &Connection, id: TaskId) -> Result<Task, KanbanError> {
         .map(serde_json::from_str)
         .transpose()
         .map_err(|_| KanbanError::Storage("integrity error: malformed block_reason".into()))?;
+
+    let question: Option<Question> = question_json
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| KanbanError::Storage("integrity error: malformed question".into()))?;
 
     let mut stmt = conn
         .prepare(
@@ -467,7 +575,7 @@ fn get_inner(conn: &Connection, id: TaskId) -> Result<Task, KanbanError> {
 
     Ok(Task {
         id, title, state, actor, depends_on, block_reason, history, created_at, prompt, result,
-        run_requested,
+        run_requested, question,
     })
 }
 
@@ -774,5 +882,118 @@ mod tests {
         b.request_run(id, "x".into(), None).unwrap();
         assert_eq!(b.next_run().unwrap().unwrap().id, id);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    // ── Questions and answers (contract 0.4.0) ────────────────────────────────
+
+    /// A task blocked on a question, after one call.
+    fn asked(b: &SqliteKanbanBoard, can_retry: bool) -> (TaskId, Uuid) {
+        let id = b.create(new_task("t")).unwrap();
+        run_to(b, id, &[TaskState::Todo, TaskState::Ready, TaskState::Running]);
+        let question = Question {
+            id: Uuid::new_v4(),
+            reason: "which base?".into(),
+            can_retry,
+            asked_at: Timestamp::now(),
+        };
+        let qid = question.id;
+        let run = Checkpoint { reply: Some("REPLY".into()), attempts: 1, ..Checkpoint::new("p") };
+        b.ask(id, "agent".into(), question, run).unwrap();
+        (id, qid)
+    }
+
+    #[test]
+    fn guidance_queues_the_task_with_its_conversation() {
+        let b = board();
+        let (id, q) = asked(&b, true);
+        let t = b.get(id).unwrap();
+        assert_eq!((t.state, t.question.unwrap().id), (TaskState::Blocked, q));
+        assert!(b.next_run().unwrap().is_none(), "a question must not run by itself");
+
+        b.answer(id, q, "human:x".into(), HumanResponse::FreeText(" ten ".into())).unwrap();
+        let t = b.next_run().unwrap().expect("queued");
+        assert!(t.question.is_none() && t.block_reason.is_none());
+        let note = t.history.iter().find(|h| h.to == TaskState::Todo && h.from == TaskState::Blocked);
+        let note = note.unwrap();
+        assert_eq!((note.actor.as_str(), note.reason.as_deref()), ("human:x", Some("answered: ten")));
+        let run = b.checkpoint(id).unwrap().unwrap();
+        let turns: Vec<_> = run.turns.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!((turns, run.attempts), (vec!["p", "REPLY", "ten"], 1));
+    }
+
+    #[test]
+    fn retry_resends_the_same_turns() {
+        let b = board();
+        let (id, q) = asked(&b, true);
+        b.answer(id, q, "x".into(), HumanResponse::Chose("retry".into())).unwrap();
+        assert_eq!(b.checkpoint(id).unwrap().unwrap().turns.len(), 1);
+        assert!(b.get(id).unwrap().run_requested);
+    }
+
+    #[test]
+    fn skip_finishes_and_stop_stays_blocked() {
+        let b = board();
+        let (id, q) = asked(&b, false);
+        b.answer(id, q, "x".into(), HumanResponse::Chose("skip".into())).unwrap();
+        let t = b.get(id).unwrap();
+        assert_eq!((t.state, t.result.as_deref()), (TaskState::Done, Some("skipped by human")));
+
+        let (id, q) = asked(&b, false);
+        b.answer(id, q, "human:x".into(), HumanResponse::Stop).unwrap();
+        let t = b.get(id).unwrap();
+        assert_eq!((t.state, t.run_requested), (TaskState::Blocked, false));
+        assert!(t.question.is_none() && b.checkpoint(id).unwrap().is_none());
+        assert_eq!(t.block_reason.unwrap().reason, "stopped by human");
+        assert_eq!(t.history.last().unwrap().actor, "human:x");
+    }
+
+    #[test]
+    fn refused_answers_change_nothing() {
+        let b = board();
+        let (id, q) = asked(&b, false);
+        let answer = |q, a| b.answer(id, q, "x".into(), a);
+        let text = |s: &str| HumanResponse::FreeText(s.into());
+        let long = "x".repeat(wyrtloom_core::kanban::MAX_ANSWER_BYTES + 1);
+        assert!(matches!(answer(Uuid::new_v4(), HumanResponse::Stop), Err(KanbanError::QuestionClosed)));
+        assert!(matches!(answer(q, text("more")), Err(KanbanError::NoRetriesLeft)));
+        assert!(matches!(
+            answer(q, HumanResponse::Chose("retry".into())),
+            Err(KanbanError::NoRetriesLeft)
+        ));
+        for bad in [text("  "), text(&long), HumanResponse::Chose("rm".into())] {
+            assert!(matches!(answer(q, bad), Err(KanbanError::InvalidAnswer(_))));
+        }
+        let t = b.get(id).unwrap();
+        assert_eq!((t.question.unwrap().id, t.history.len()), (q, 4));
+
+        answer(q, HumanResponse::Stop).unwrap();
+        assert!(matches!(answer(q, HumanResponse::Stop), Err(KanbanError::QuestionClosed)));
+    }
+
+    #[test]
+    fn a_fresh_request_or_a_move_drops_the_conversation() {
+        let b = board();
+        let (id, q) = asked(&b, true);
+        b.request_run(id, "x".into(), None).unwrap();
+        assert!(b.get(id).unwrap().question.is_none() && b.checkpoint(id).unwrap().is_none());
+
+        let (id, _) = asked(&b, true);
+        b.transition(id, TaskState::Todo, "x".into(), None).unwrap();
+        assert!(b.get(id).unwrap().question.is_none() && b.checkpoint(id).unwrap().is_none());
+        assert!(b.answer(id, q, "x".into(), HumanResponse::Stop).is_err());
+
+        // Also when the task was answered and is already waiting in Ready.
+        let (id, q) = asked(&b, true);
+        b.answer(id, q, "x".into(), HumanResponse::Chose("retry".into())).unwrap();
+        b.request_run(id, "x".into(), Some("new".into())).unwrap();
+        assert!(b.checkpoint(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_damaged_checkpoint_is_an_error_not_a_fresh_run() {
+        let b = board();
+        let (id, _) = asked(&b, true);
+        b.conn.lock().unwrap().execute("UPDATE tasks SET checkpoint = '{'", []).unwrap();
+        assert!(matches!(b.checkpoint(id), Err(KanbanError::Storage(_))));
     }
 }
