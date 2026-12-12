@@ -20,7 +20,7 @@ use crate::kanban::{
     BlockReason, BlockedBy, Checkpoint, KanbanBoard, KanbanError, Limits, NewTask, Part, Plan,
     Proposal, Question, TaskState, Work, MAX_ANSWER_BYTES,
 };
-use crate::logger::{CallLog, CallLogger, CallOutcome};
+use crate::logger::{CallLog, CallLogger, CallOutcome, MAX_OUTPUT_BYTES};
 use crate::profile::TaskProfile;
 use crate::provider::{GenerationRequest, LlmProvider, Message};
 use crate::types::{ActorId, TaskId, Timestamp};
@@ -96,9 +96,11 @@ enum Reply {
 /// cause a false parse failure.
 fn parse_llm_output(text: &str) -> Result<Reply, String> {
     let mut search = text;
+    let mut wrong = None;
     while let Some(offset) = search.find('{') {
         let candidate = &search[offset..];
-        if let Ok(resp) = serde_json::from_str::<LlmResponse>(candidate) {
+        let parsed = serde_json::from_str::<LlmResponse>(candidate);
+        if let Ok(resp) = parsed {
             return match resp.status.to_lowercase().as_str() {
                 "done" => Ok(Reply::Done {
                     result: resp.result.unwrap_or_default(),
@@ -109,9 +111,57 @@ fn parse_llm_output(text: &str) -> Result<Reply, String> {
                 other     => Err(format!("unknown status field: '{}'", other)),
             };
         }
+        // The first is the outermost, so its fault is the one that matters.
+        wrong = wrong.or(parsed.err());
         search = &search[offset + 1..];
     }
-    Err("no valid JSON object found in response".into())
+    Err(match wrong {
+        None => "the reply has no JSON object in it".into(),
+        Some(e) if e.is_eof() => "its JSON is not complete: a closing bracket is missing, or it was cut off".into(),
+        Some(e) => format!("the reply is not valid JSON: {e}"),
+    })
+}
+
+/// The shape of the replies that [`parse_llm_output`] takes, as a JSON Schema. Small
+/// models often lose a bracket without one.
+///
+/// Written as text, since a model fills in the fields in the order they have here: a
+/// path before its content, and a status first.
+fn reply_schema(works_on_files: bool, may_split: bool) -> String {
+    const TEXT: &str = r#"{"type":"string"}"#;
+    fn object(fields: &[(&str, &str)]) -> String {
+        let names: Vec<_> = fields.iter().map(|(name, _)| format!("\"{name}\"")).collect();
+        let shapes: Vec<_> = fields.iter().map(|(name, s)| format!("\"{name}\":{s}")).collect();
+        format!(
+            r#"{{"type":"object","properties":{{{}}},"required":[{}],"additionalProperties":false}}"#,
+            shapes.join(","),
+            names.join(",")
+        )
+    }
+    let list = |items: &str| format!(r#"{{"type":"array","items":{items}}}"#);
+    let any = |forms: &[String]| format!(r#"{{"anyOf":[{}]}}"#, forms.join(","));
+    let status = |name: &str| format!(r#"{{"const":"{name}"}}"#);
+
+    let edits = list(&object(&[("find", TEXT), ("replace", TEXT)]));
+    // One kind of change for each file.
+    let changes = list(&any(&[
+        object(&[("path", TEXT), ("content", TEXT)]),
+        object(&[("path", TEXT), ("edits", &edits)]),
+        object(&[("path", TEXT), ("delete", r#"{"const":true}"#)]),
+    ]));
+    let (done, blocked, delegate) = (status("done"), status("blocked"), status("delegate"));
+    let paths = list(TEXT);
+    let mut done = vec![("status", done.as_str()), ("result", TEXT)];
+    let mut part = vec![("title", TEXT), ("prompt", TEXT)];
+    if works_on_files {
+        done.push(("files", &changes));
+        part.extend([("files", paths.as_str()), ("reads", &paths)]);
+    }
+    let mut forms = vec![object(&done), object(&[("status", &blocked), ("reason", TEXT)])];
+    if may_split {
+        forms.push(object(&[("status", &delegate), ("tasks", &list(&object(&part)))]));
+    }
+    any(&forms)
 }
 
 /// A failed attempt: why, and what the model said (`None` if the call failed).
@@ -154,6 +204,15 @@ fn displayable(text: &str) -> String {
         out.push(c);
     }
     out
+}
+
+/// A reply as the call log keeps it.
+fn kept(raw: &str) -> String {
+    let mut end = raw.len().min(MAX_OUTPUT_BYTES);
+    while !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == raw.len() { raw.into() } else { format!("{}\n[the rest was not kept]", &raw[..end]) }
 }
 
 /// Model text without control characters, or the marks that reorder text on
@@ -339,6 +398,7 @@ impl Pipeline {
                 system_prompt.push_str(PART_FILES_PROMPT);
             }
         }
+        let schema = reply_schema(desk.is_some(), may_split.is_some());
         loop {
             let files = match desk.as_ref().map(Desk::snapshot).transpose() {
                 Ok(files) => files.unwrap_or_default(),
@@ -357,7 +417,7 @@ impl Pipeline {
             }
             run.attempts += 1;
             let mut proposed = None;
-            let mut reason = match self.attempt(task_id, &messages, desk.is_some()) {
+            let mut reason = match self.attempt(task_id, &messages, desk.is_some(), &schema) {
                 Ok(Attempt::Done { result, files: changes, raw }) => {
                     let Some(desk) = &desk else {
                         return self.finish(task_id, "completed", result);
@@ -555,6 +615,7 @@ impl Pipeline {
         task_id: TaskId,
         messages: &[Message],
         files: bool,
+        schema: &str,
     ) -> Result<Attempt, Blocked> {
         let budget = self.profile.max_output_tokens;
         let req = GenerationRequest {
@@ -564,7 +625,7 @@ impl Pipeline {
         };
 
         // ── execute: call the LLM ─────────────────────────────────────────────
-        let resp = match self.provider.generate(req) {
+        let resp = match self.provider.generate_json(req, schema) {
             Ok(resp) => resp,
             Err(e) => {
                 let reason = e.to_string();
@@ -574,6 +635,7 @@ impl Pipeline {
                         task_id,
                         crate::provider::Usage { input_tokens: 0, output_tokens: 0, cost: None },
                         CallOutcome::Failed(reason.clone()),
+                        None,
                     ))
                     .ok();
                 return Err(Blocked { reason, reply: None });
@@ -583,9 +645,10 @@ impl Pipeline {
         if debug_enabled() {
             eprintln!("[wyrtloom] LLM raw response: {}", raw);
         }
-        self.logger
-            .record(self.make_call_log(task_id, resp.usage, CallOutcome::Completed))
-            .ok();
+        let log = self.make_call_log(task_id, resp.usage, CallOutcome::Completed, Some(kept(&raw)));
+        if let Err(e) = self.logger.record(log) {
+            eprintln!("[wyrtloom] the call could not be logged: {e}");
+        }
 
         // ── verify: parse structured JSON output (finding 008) ────────────────
         match parse_llm_output(&raw) {
@@ -597,7 +660,7 @@ impl Pipeline {
                     eprintln!("[wyrtloom] could not parse LLM output: {}", parse_err);
                 }
                 Err(Blocked {
-                    reason: format!("unparseable LLM output: {}", parse_err),
+                    reason: format!("The model's reply could not be used: {parse_err}. The reply is in the call log."),
                     reply: Some(raw),
                 })
             }
@@ -731,6 +794,7 @@ impl Pipeline {
         task_id: TaskId,
         usage: crate::provider::Usage,
         outcome: CallOutcome,
+        output: Option<String>,
     ) -> CallLog {
         CallLog {
             task: task_id,
@@ -740,6 +804,7 @@ impl Pipeline {
             usage,
             outcome,
             at: Timestamp::now(),
+            output,
         }
     }
 
@@ -755,5 +820,24 @@ impl Pipeline {
             )
             .ok();
         PipelineOutcome::Blocked { task_id, reason }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    #[test]
+    fn the_schema_offers_only_what_the_card_may_do() {
+        for (files, split) in [(false, false), (true, false), (false, true), (true, true)] {
+            let text = reply_schema(files, split);
+            let schema: Value = serde_json::from_str(&text).unwrap();
+            let forms = schema["anyOf"].as_array().unwrap();
+            assert_eq!(forms.len(), if split { 3 } else { 2 });
+            assert_eq!(forms[0]["properties"].get("files").is_some(), files);
+            assert_eq!(text.contains("\"reads\""), files && split);
+            assert!(text.starts_with(r#"{"anyOf":[{"type":"object","properties":{"status":"#));
+        }
     }
 }

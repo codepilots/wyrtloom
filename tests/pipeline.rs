@@ -565,3 +565,25 @@ fn a_split_can_be_approved_at_the_terminal() {
     assert_eq!(board.get(id).unwrap().state, TaskState::Done);
     assert_eq!(*yes.offered.lock().unwrap(), vec![vec!["approve", "retry", "skip"]]);
 }
+
+#[test]
+fn what_the_model_replied_is_kept_however_unusable() {
+    let bad = r#"{"status":"done","result":"a \* b"}"#;
+    for (reply, why) in [
+        (bad, "invalid escape"),
+        (r#"{"status":"done","result":"and th"#, "closing bracket is missing"),
+        ("I added it.", "no JSON object"),
+    ] {
+        let mut rig = rig(sqlite(), &[reply], Arc::new(ScriptedEscalation::stop()));
+        rig.pipeline.escalation = EscalationMode::Save;
+        let PipelineOutcome::Blocked { task_id, reason } = rig.pipeline.run("t", "p") else {
+            panic!("{reply} was accepted");
+        };
+        let calls = rig.logger.calls_for(task_id).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].output.as_deref(), Some(reply));
+        let task = rig.board.get(task_id).unwrap();
+        assert!(reason.contains(why), "{reason}");
+        assert_eq!(task.question.unwrap().reason, reason);
+    }
+}

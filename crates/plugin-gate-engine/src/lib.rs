@@ -351,6 +351,7 @@ impl<'a> GateEngine<'a> {
             usage: Usage { input_tokens: 0, output_tokens: 0, cost: None },
             outcome,
             at: Timestamp::now(),
+            output: None,
         };
         // `?` converts LogError → GateError::Audit via the `From` impl.
         self.logger.record(entry)?;

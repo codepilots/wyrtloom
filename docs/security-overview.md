@@ -216,7 +216,7 @@ endpoint and SSRF:
   **exact** host of `localhost`/`127.0.0.1`, or `https`, and **rejects any
   userinfo**. This defeats `http://localhost@evil.com`, `http://localhost.evil.com`,
   `http://127.0.0.1.evil/`, and IMDS `http://169.254.169.254/...`. Redirects are
-  disabled (following one re-enables SSRF) and a 30 s timeout applies.
+  disabled (following one re-enables SSRF) and a timeout applies: 30 s, plus 1 s for every 20 tokens the reply may have.
 - **Response body cap** — 8 MiB, enforced **before** deserialization by streaming
   through `take(cap + 1)`, so a chunked / absent / lying Content-Length cannot
   exhaust memory.

@@ -31,6 +31,12 @@ runtime on an existing board never spends money by itself.
 A blocked task stays `Blocked` with the agent's question. An answer continues the conversation
 ([blocked-agent-replies.md](blocked-agent-replies.md)); requesting a run starts over.
 
+## What the model replied
+
+Every reply is kept word for word in the call log (`[storage] logger_db`), up to 256 KiB each, also when it
+could not be used. Operators see a card's replies on the card. A reply can repeat anything the agent was
+shown, project files included, and stays until the database is removed. What was sent is not kept.
+
 ## After a crash
 
 A task the worker left `Running` is moved to `Blocked` at the next start, with the reason

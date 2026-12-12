@@ -7,6 +7,7 @@
 
 use crate::kanban::KanbanBoard;
 use crate::logger::{CallLog, CallLogger, LogError};
+use crate::types::TaskId;
 use crate::workspace::Workspace;
 use std::sync::Arc;
 use thiserror::Error;
@@ -14,6 +15,9 @@ use thiserror::Error;
 /// Read-only access to the call log, so a frontend cannot add entries.
 pub trait CallHistory: Send + Sync {
     fn calls(&self) -> Result<Vec<CallLog>, LogError>;
+
+    /// The calls made for one task, oldest first, with what the model replied.
+    fn calls_for(&self, task: TaskId) -> Result<Vec<CallLog>, LogError>;
 }
 
 /// The only way to turn a logger into a [`CallHistory`]. The logger is private,
@@ -29,6 +33,10 @@ impl ReadOnlyLog {
 impl CallHistory for ReadOnlyLog {
     fn calls(&self) -> Result<Vec<CallLog>, LogError> {
         self.0.all_logs()
+    }
+
+    fn calls_for(&self, task: TaskId) -> Result<Vec<CallLog>, LogError> {
+        self.0.calls_for(task)
     }
 }
 

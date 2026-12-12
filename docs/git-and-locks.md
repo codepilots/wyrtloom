@@ -160,6 +160,7 @@ the repository, apply at once, and are saved to `wyrtloom.toml` with its comment
 
 - **Turning projects on needs a restart**, because capabilities are granted at boot.
 - A project cannot be edited or removed while a card has work under way on it.
+- A card names files and folders. `.` is the whole project, and `*` is refused, as it would be taken literally.
 - Names are fixed, as cards refer to them. Removing a project leaves its repository and branches alone.
 - One repository cannot be two projects: locks go by project and would not hold between them.
 - If a project's folder is moved or deleted, the host does not start and says which one. Correct it in

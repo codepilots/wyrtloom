@@ -105,6 +105,10 @@ impl Work {
             let mut out: Vec<String> = vec![];
             for path in list {
                 let path = normal_path(&path)?;
+                // Taken literally it would name a file that is not there.
+                if path.contains('*') {
+                    return Err("'*' does not stand for other names here; name files or folders, or '.' for the whole project");
+                }
                 if !out.contains(&path) {
                     out.push(path);
                 }

@@ -1,7 +1,7 @@
 /// Ollama LLM provider plugin.
 ///
 /// Security hardening (see CHANGELOG.md):
-///   006 – HTTP client: 30-second timeout, redirect following disabled,
+///   006 – HTTP client: bounded timeout, redirect following disabled,
 ///         base_url scheme validated at construction (http://localhost or https:// only).
 ///   007 – Terminal output and escalation prompts: ANSI/control-sequence
 ///         stripped from all externally-sourced strings.
@@ -132,6 +132,9 @@ struct OllamaRequest<'a> {
     model: &'a str,
     messages: Vec<OllamaMessage<'a>>,
     stream: bool,
+    /// A JSON Schema that the reply is held to while it is generated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<&'a serde_json::value::RawValue>,
     options: OllamaOptions,
 }
 
@@ -160,8 +163,29 @@ struct OllamaMessageResponse {
     content: String,
 }
 
-impl LlmProvider for OllamaProvider {
-    fn generate(&self, req: GenerationRequest) -> Result<GenerationResponse, ProviderError> {
+/// How long to wait for a reply of at most `tokens`: what the model needs to start, and
+/// then a pace of 20 tokens a second. Still bounded, so that a hung server is given up on.
+fn patience(tokens: u32) -> Duration {
+    Duration::from_secs(30 + u64::from(tokens.min(MAX_WAIT_TOKENS) / 20))
+}
+
+/// Longer replies get no more time than this many tokens do.
+const MAX_WAIT_TOKENS: u32 = 16 * 1024;
+
+/// What Ollama says when it stops a model that goes on repeating itself.
+const REPEATING: &[u8] = b"token repeat limit";
+
+impl OllamaProvider {
+    fn chat(
+        &self,
+        req: GenerationRequest,
+        schema: Option<&str>,
+    ) -> Result<GenerationResponse, ProviderError> {
+        // Passed on as it is, because the order of its fields matters to the model.
+        let schema: Option<&serde_json::value::RawValue> = schema
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| ProviderError::Provider("the schema is not valid JSON".into()))?;
         let messages: Vec<OllamaMessage> = req
             .messages
             .iter()
@@ -179,19 +203,22 @@ impl LlmProvider for OllamaProvider {
             model: &req.model,
             messages,
             stream: false,
+            format: schema,
             options: OllamaOptions { num_predict: req.max_output_tokens },
         };
 
         let url = format!("{}/api/chat", self.base_url);
+        let wait = patience(req.max_output_tokens);
         let resp = self
             .client
             .post(&url)
+            .timeout(wait)
             .json(&body)
             .send()
             // Map transport errors to a generic category (finding 021).
             .map_err(|e| {
                 if e.is_timeout() {
-                    ProviderError::Transport("connection timed out".into())
+                    ProviderError::Transport(format!("no reply within {} seconds", wait.as_secs()))
                 } else if e.is_connect() {
                     ProviderError::Transport("connection refused".into())
                 } else {
@@ -204,6 +231,11 @@ impl LlmProvider for OllamaProvider {
             429 => return Err(ProviderError::RateLimited),
             s if s >= 400 => {
                 // Do not include the raw server body in the error (finding 021).
+                let body = read_capped_body(resp).unwrap_or_default();
+                if body.windows(REPEATING.len()).any(|w| w == REPEATING) {
+                    let why = "the model got stuck repeating itself, so Ollama stopped it";
+                    return Err(ProviderError::Provider(why.into()));
+                }
                 return Err(ProviderError::Provider(format!("server returned HTTP {}", s)));
             }
             _ => {}
@@ -227,6 +259,20 @@ impl LlmProvider for OllamaProvider {
             content: vec![ContentBlock::Text(clean_content)],
             usage,
         })
+    }
+}
+
+impl LlmProvider for OllamaProvider {
+    fn generate(&self, req: GenerationRequest) -> Result<GenerationResponse, ProviderError> {
+        self.chat(req, None)
+    }
+
+    fn generate_json(
+        &self,
+        req: GenerationRequest,
+        schema: &str,
+    ) -> Result<GenerationResponse, ProviderError> {
+        self.chat(req, Some(schema))
     }
 
     fn models(&self) -> Vec<ModelDescriptor> {
@@ -320,6 +366,70 @@ mod tests {
         };
         let err = provider.generate(req).unwrap_err();
         assert!(matches!(err, ProviderError::Transport(_)));
+    }
+
+    /// Answers one request with `status` and `body`, and returns the request's body.
+    fn one_answer(status: &str, body: &str) -> (OllamaProvider, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let provider =
+            OllamaProvider::new(format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let answer =
+            format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (mut got, mut buf) = (vec![], [0; 4096]);
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&got);
+                let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                let length = head.lines().find_map(|l| {
+                    l.to_lowercase().strip_prefix("content-length:")?.trim().parse::<usize>().ok()
+                });
+                if body.len() >= length.unwrap() {
+                    stream.write_all(answer.as_bytes()).unwrap();
+                    return body.to_string();
+                }
+            }
+        });
+        (provider, server)
+    }
+
+    fn hello() -> GenerationRequest {
+        GenerationRequest { messages: vec![Message::user("hi")], max_output_tokens: 9, model: "m".into() }
+    }
+
+    #[test]
+    fn longer_replies_are_waited_for_longer_but_not_forever() {
+        assert_eq!(patience(0).as_secs(), 30);
+        assert_eq!(patience(8192).as_secs(), 439);
+        assert_eq!(patience(u32::MAX), patience(MAX_WAIT_TOKENS));
+    }
+
+    #[test]
+    fn a_schema_is_passed_on_and_only_when_there_is_one() {
+        let ok = r#"{"message":{"content":"{}"},"done":true}"#;
+        let schema = r#"{"z":1,"a":2}"#;
+        let (provider, server) = one_answer("200 OK", ok);
+        assert_eq!(provider.generate_json(hello(), schema).unwrap().full_text(), "{}");
+        assert!(server.join().unwrap().contains(&format!("\"format\":{schema}")), "in its order");
+        let (provider, server) = one_answer("200 OK", ok);
+        provider.generate(hello()).unwrap();
+        assert!(!server.join().unwrap().contains("format"));
+    }
+
+    #[test]
+    fn a_model_that_repeats_itself_is_told_apart_from_other_failures() {
+        for (body, told) in [
+            (r#"{"error":"prediction aborted, token repeat limit reached"}"#, "repeating itself"),
+            (r#"{"error":"secret detail"}"#, "HTTP 500"),
+        ] {
+            let (provider, server) = one_answer("500 Internal Server Error", body);
+            let err = provider.generate(hello()).unwrap_err().to_string();
+            server.join().unwrap();
+            assert!(err.contains(told) && !err.contains("secret"), "{err}");
+        }
     }
 
     // 007 — ANSI stripping

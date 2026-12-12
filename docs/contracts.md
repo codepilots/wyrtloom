@@ -229,6 +229,9 @@ pub enum KanbanError {
 ```rust
 pub trait LlmProvider: Send + Sync {
     fn generate(&self, req: GenerationRequest) -> Result<GenerationResponse, ProviderError>;
+    /// Optional: hold the reply to a JSON Schema. Defaults to `generate`.
+    fn generate_json(&self, req: GenerationRequest, schema: &str)
+        -> Result<GenerationResponse, ProviderError>;
     fn models(&self) -> Vec<ModelDescriptor>;
 }
 ```
@@ -532,7 +535,11 @@ pub trait CallLogger: Send + Sync {
     fn record(&self, entry: CallLog) -> Result<(), LogError>;
 
     /// Implementations that do not retain readable history return an empty vec.
+    /// Entries come without `output`.
     fn all_logs(&self) -> Result<Vec<CallLog>, LogError> { Ok(Vec::new()) }
+
+    /// One task's calls, oldest first, with `output`. Optional, like `all_logs`.
+    fn calls_for(&self, task: TaskId) -> Result<Vec<CallLog>, LogError> { Ok(Vec::new()) }
 }
 ```
 
@@ -549,6 +556,7 @@ pub struct CallLog {
     pub usage: Usage,            // the cost-model schema from provider.rs
     pub outcome: CallOutcome,
     pub at: Timestamp,
+    pub output: Option<String>,  // the model's reply, up to 256 KiB
 }
 ```
 

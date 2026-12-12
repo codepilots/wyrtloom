@@ -8,7 +8,7 @@ use rusqlite::{params, Connection};
 use std::sync::{Mutex, MutexGuard};
 use wyrtloom_core::logger::{CallLog, CallLogger, CallOutcome, LogError};
 use wyrtloom_core::storage::validate_db_path;
-use wyrtloom_core::types::Timestamp;
+use wyrtloom_core::types::{TaskId, Timestamp};
 
 pub struct SqliteCallLogger {
     conn: Mutex<Connection>,
@@ -44,7 +44,8 @@ impl SqliteCallLogger {
     fn init_schema(&self) -> Result<(), rusqlite::Error> {
         // A poisoned lock during construction recovers the guard; no other
         // thread can be mutating the connection at init time.
-        self.conn.lock().unwrap_or_else(|e| e.into_inner()).execute_batch(
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS call_logs (
                 id            INTEGER PRIMARY KEY AUTOINCREMENT,
                 task_id       TEXT NOT NULL,
@@ -57,29 +58,34 @@ impl SqliteCallLogger {
                 cost_currency TEXT,
                 outcome       TEXT NOT NULL,
                 outcome_detail TEXT,
-                at            TEXT NOT NULL
-            );",
-        )
+                at            TEXT NOT NULL,
+                output        TEXT
+            );
+            CREATE INDEX IF NOT EXISTS call_logs_by_task ON call_logs (task_id);",
+        )?;
+        // Databases from before replies were kept.
+        if conn.prepare("SELECT output FROM call_logs").is_err() {
+            conn.execute_batch("ALTER TABLE call_logs ADD COLUMN output TEXT")?;
+        }
+        Ok(())
     }
 
-}
-
-
-impl CallLogger for SqliteCallLogger {
-    fn all_logs(&self) -> Result<Vec<CallLog>, LogError> {
+    /// The calls of one task with the model's replies, or all calls without.
+    fn select(&self, task: Option<TaskId>) -> Result<Vec<CallLog>, LogError> {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
                 "SELECT task_id, profile, provider, model,
                         input_tokens, output_tokens,
                         cost_microdollars, cost_currency,
-                        outcome, outcome_detail, at
-                 FROM call_logs ORDER BY id",
+                        outcome, outcome_detail, at,
+                        CASE WHEN ?1 IS NULL THEN NULL ELSE output END
+                 FROM call_logs WHERE ?1 IS NULL OR task_id = ?1 ORDER BY id",
             )
             .map_err(|_| LogError::Storage("prepare failed".into()))?;
 
         let rows = stmt
-            .query_map([], |row| {
+            .query_map([task.map(|t| t.to_string())], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -92,6 +98,7 @@ impl CallLogger for SqliteCallLogger {
                     row.get::<_, String>(8)?,
                     row.get::<_, Option<String>>(9)?,
                     row.get::<_, String>(10)?,
+                    row.get::<_, Option<String>>(11)?,
                 ))
             })
             .map_err(|_| LogError::Storage("query failed".into()))?;
@@ -101,7 +108,7 @@ impl CallLogger for SqliteCallLogger {
             let (task_id_str, profile, provider, model,
                  input_tokens, output_tokens,
                  cost_microdollars, cost_currency,
-                 outcome_str, outcome_detail, at_str) =
+                 outcome_str, outcome_detail, at_str, output) =
                 row.map_err(|_| LogError::Storage("row read failed".into()))?;
 
             let task = task_id_str
@@ -135,9 +142,20 @@ impl CallLogger for SqliteCallLogger {
                 usage: wyrtloom_core::provider::Usage { input_tokens, output_tokens, cost },
                 outcome,
                 at,
+                output,
             });
         }
         Ok(logs)
+    }
+}
+
+impl CallLogger for SqliteCallLogger {
+    fn all_logs(&self) -> Result<Vec<CallLog>, LogError> {
+        self.select(None)
+    }
+
+    fn calls_for(&self, task: TaskId) -> Result<Vec<CallLog>, LogError> {
+        self.select(Some(task))
     }
 
     fn record(&self, entry: CallLog) -> Result<(), LogError> {
@@ -158,8 +176,8 @@ impl CallLogger for SqliteCallLogger {
                  (task_id, profile, provider, model,
                   input_tokens, output_tokens,
                   cost_microdollars, cost_currency,
-                  outcome, outcome_detail, at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                  outcome, outcome_detail, at, output)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
                 params![
                     entry.task.to_string(),
                     entry.profile,
@@ -172,6 +190,7 @@ impl CallLogger for SqliteCallLogger {
                     outcome_str,
                     outcome_detail,
                     entry.at.0.to_rfc3339(),
+                    entry.output,
                 ],
             )
             .map_err(|_| LogError::Storage("insert failed".into()))?;
@@ -200,6 +219,7 @@ mod tests {
             usage: Usage { input_tokens: 10, output_tokens: 20, cost: None },
             outcome,
             at: Timestamp::now(),
+            output: None,
         }
     }
 
@@ -248,6 +268,38 @@ mod tests {
         assert_eq!(logs[0].task, task_id);
         assert_eq!(logs[0].provider, "ollama");
         assert_eq!(logs[0].model, "llama3.2");
+    }
+
+    #[test]
+    fn replies_are_kept_and_listed_by_task_only() {
+        let l = logger();
+        let reply = |text: &str| CallLog { output: Some(text.into()), ..sample(CallOutcome::Completed) };
+        let mine = reply("one");
+        let task = mine.task;
+        l.record(mine).unwrap();
+        l.record(reply("someone else's")).unwrap();
+        l.record(CallLog { task, ..reply("two") }).unwrap();
+        let kept: Vec<_> = l.calls_for(task).unwrap().into_iter().map(|c| c.output).collect();
+        assert_eq!(kept, [Some("one".to_string()), Some("two".to_string())]);
+        let all = l.all_logs().unwrap();
+        assert!(all.len() == 3 && all.iter().all(|c| c.output.is_none()));
+    }
+
+    #[test]
+    fn a_log_from_before_replies_were_kept_still_opens() {
+        let path = std::env::temp_dir().join(format!("wyrtloom-log-{}.db", Uuid::new_v4()));
+        let entry = sample(CallOutcome::Completed);
+        let task = entry.task;
+        {
+            let l = SqliteCallLogger::open(path.to_str().unwrap()).unwrap();
+            l.record(entry).unwrap();
+            l.lock().unwrap().execute_batch("ALTER TABLE call_logs DROP COLUMN output").unwrap();
+        }
+        for _ in 0..2 {
+            let l = SqliteCallLogger::open(path.to_str().unwrap()).unwrap();
+            assert!(l.calls_for(task).unwrap()[0].output.is_none());
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     // 010 — path traversal is rejected

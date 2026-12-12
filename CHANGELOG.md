@@ -2,6 +2,19 @@
 
 ---
 
+## Seeing what the model replied (2026-12-12)
+
+- **Every reply is kept in the call log**, word for word, and shown on the card to Operators. Existing
+  databases migrate in place; earlier replies were not kept.
+- **Ollama is held to the shape of a usable reply** while it generates. In a trial with `llama3.2:3b`, usable
+  replies for a new file went from 0 to 9 out of 10. Other providers are asked as before.
+- **Ollama gets longer for longer replies**: 30 seconds as before, plus a second for every 20 tokens allowed.
+- **An edit that finds nothing in a missing or empty file** is taken as the file's content.
+- **An unusable reply now says what is wrong with it**: no JSON, cut off, or where the JSON is invalid.
+- **`*` in a card's files is refused** with a hint, instead of being taken as a file name.
+
+---
+
 ## Installing apart from the repository (2026-12-12)
 
 - **`scripts/install.sh`** puts the programs, the config and all data in a folder of their own, `~/.wyrtloom`

@@ -50,6 +50,7 @@ fn practice_to_log(task: TaskId, actor: &ActorId, event: &PracticeEvent, at: Tim
         // PRACTICE, not assessment: Partial is developmental, not a Failed/penalty.
         outcome: CallOutcome::Partial(detail),
         at,
+        output: None,
     }
 }
 

@@ -241,6 +241,14 @@ pub fn apply(
         let current = now.get(path.as_str()).copied();
         let content = match (&change.content, &change.edits, change.delete) {
             (Some(content), None, false) => Some(content.clone()),
+            // Finding nothing in a file with nothing in it can only mean this.
+            (None, Some(edits), false)
+                if current.unwrap_or_default().is_empty()
+                    && edits.len() == 1
+                    && edits[0].find.is_empty() =>
+            {
+                Some(edits[0].replace.clone())
+            }
             (None, Some(edits), false) => {
                 let mut text =
                     current.ok_or_else(|| format!("{path} does not exist, so it has nothing to edit"))?
@@ -399,6 +407,12 @@ mod tests {
             content: Some("x".repeat(MAX_FILE_BYTES + 1)),
             ..Default::default()
         };
+        let first = r#"{"path":"a","edits":[{"find":"","replace":"new"}]}"#;
+        for now in [vec![], vec![text("a", "")]] {
+            let writes = apply(&[change(first)], &work(&["a"]), &now).unwrap();
+            assert_eq!(writes[0].content.as_deref(), Some("new"));
+        }
+        assert!(apply(&[change(first)], &work(&["a"]), &[text("a", "old")]).is_err());
         assert!(apply(&[big], &work(&["."]), &[]).is_err());
         let c = |path: String| FileChange { path, content: Some("x".into()), ..Default::default() };
         assert!(apply(&[c("a".into()), c("./a".into())], &work(&["."]), &[]).is_err());

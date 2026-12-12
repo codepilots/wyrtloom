@@ -194,7 +194,7 @@ persists state through storage plugins. The security boundaries we defend:
   categories (`connection timed out`/`connection refused`/`network error`,
   lines 179-187) and HTTP ≥400 bodies are *not* echoed (lines 189-197), so socket
   addresses and server internals do not leak (test `transport_error_is_generic`).
-- **30s timeout, redirects disabled** (lines 33-39): redirect following is set to
+- **30s timeout, longer for long replies; redirects disabled** (lines 33-39): redirect following is set to
   `Policy::none()` precisely because automatic following would re-enable SSRF.
 
 ### 6. Contracts imposing security invariants

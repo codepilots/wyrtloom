@@ -2112,7 +2112,7 @@ mod tests {
     #[test]
     fn unusable_files_are_refused_when_the_card_is_made() {
         let b = board();
-        for files in [&["../x"][..], &[".git/config"], &["/etc"]] {
+        for files in [&["../x"][..], &[".git/config"], &["/etc"], &["*"], &["src/*.rs"]] {
             let work = Work { project: "p".into(), files: list(files), reads: vec![] };
             let got = b.create(NewTask { work: Some(work), ..new_task("w") });
             assert!(matches!(got, Err(KanbanError::InvalidWork(_))));

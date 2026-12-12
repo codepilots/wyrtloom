@@ -93,6 +93,17 @@ pub enum ProviderError {
 /// Stable interface contract for calling a language model.
 pub trait LlmProvider: Send + Sync {
     fn generate(&self, req: GenerationRequest) -> Result<GenerationResponse, ProviderError>;
+
+    /// Like `generate`, for a reply that is to be JSON of the shape `schema` (the
+    /// text of a JSON Schema). A provider that can hold the model to it should. The caller checks the
+    /// reply in any case.
+    fn generate_json(
+        &self,
+        req: GenerationRequest,
+        _schema: &str,
+    ) -> Result<GenerationResponse, ProviderError> {
+        self.generate(req)
+    }
     fn models(&self) -> Vec<ModelDescriptor>;
 }
 
