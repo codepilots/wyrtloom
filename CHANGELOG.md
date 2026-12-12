@@ -2,6 +2,17 @@
 
 ---
 
+## Agents can see why a test fails (2026-12-12)
+
+- **New tool `run`**, with checks on: a short program in the project's language, in the same sandbox as the tests. New in the contract
+  `wyrtloom.check`: `Checker::try_out`, which by default is refused.
+- **Failing tests say more.** Their texts are cut in the middle and not at the start, and each gets a share of the room.
+- Agents are told that a test must not confirm a bug, and "any file of the project" instead of ".".
+- An edit that changes nothing is an error. A repeated step is warned about before it ends the run.
+- Trials: `docs/checks-research.md`.
+
+---
+
 ## Settings that describe themselves (2026-12-12)
 
 - **Plugins publish their settings, and the dashboard shows them in forms.** The format is a part of JSON Schema. The core's own sections

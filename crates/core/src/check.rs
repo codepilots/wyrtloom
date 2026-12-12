@@ -158,6 +158,19 @@ pub trait Checker: Send + Sync {
     /// `stop` becomes true when nobody waits for the result any more.
     fn run(&self, job: &Job, stop: &dyn Fn() -> bool) -> Result<Measured, CheckError>;
 
+    /// Run a program that the agent wrote, with the project in the folder `at` as its
+    /// working folder, and return what it printed. Nothing it changes is kept. The folder
+    /// that holds `at` may be written to.
+    fn try_out(
+        &self,
+        _project: &str,
+        _at: &Path,
+        _program: &str,
+        _stop: &dyn Fn() -> bool,
+    ) -> Result<String, CheckError> {
+        Err(CheckError::Impossible("programs cannot be run for this kind of project".into()))
+    }
+
     /// Fetch what the project in the folder `at` needs to run its tests, and say what was
     /// done. The only step that uses the network. A person starts it, never an agent.
     fn prepare(&self, project: &str, at: &Path) -> Result<String, CheckError>;
@@ -229,7 +242,8 @@ impl Checked {
 
     /// What the agent should do about it. `None` if nothing. A part of a larger card is
     /// only held to its tests passing.
-    pub fn advice(&self, part: bool, min_lines: u32) -> Option<String> {
+    /// It should take up about `room` bytes at most.
+    pub fn advice(&self, part: bool, min_lines: u32, room: usize) -> Option<String> {
         let mut todo = vec![];
         let Some(m) = &self.measured else {
             if part || !self.reasons.iter().any(|r| *r == CheckError::NoTests.to_string()) {
@@ -237,9 +251,11 @@ impl Checked {
             }
             return Some("- There are no tests. Add tests for your change.".into());
         };
+        // Every failure gets its share, and some is left for what else there is to do.
+        let share = room * 3 / 4 / m.failed.len().clamp(1, 5);
         for f in m.failed.iter().take(5) {
             let before = if f.before { " (it failed before your change too)" } else { "" };
-            todo.push(format!("- The test {} fails{before}:\n{}", f.test, f.why));
+            todo.push(format!("- The test {} fails{before}:\n{}", f.test, shorten(&f.why, share)));
         }
         if m.failed.len() > 5 {
             todo.push(format!("- {} more tests fail.", m.failed.len() - 5));
@@ -427,6 +443,25 @@ impl Checks {
         Ok(Outcome { measured, unmeasured, exported })
     }
 
+    /// Run a program of the agent with the files on `branch` as they are now.
+    pub fn try_out(
+        &self,
+        workspace: &dyn Workspace,
+        branch: &Branch,
+        program: &str,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Result<String, CheckError>, WorkspaceError> {
+        let failed = |e: std::io::Error| WorkspaceError::Storage(format!("no room for a copy: {e}"));
+        let scratch = Scratch::new().map_err(failed)?;
+        let new = scratch.0.join("new");
+        let exported = workspace.export(branch, &new, &scratch.0.join("old"))?;
+        let Some(checker) = self.checkers.iter().find(|c| c.finds(&exported.files)) else {
+            return Ok(Err(CheckError::Impossible("programs cannot be run for this kind of project".into())));
+        };
+        let printed = self.alone(stop).and_then(|_busy| checker.try_out(&branch.project, &new, program, stop));
+        Ok(printed.map(|text| mark_invisible(&text)))
+    }
+
     fn alone(&self, stop: &dyn Fn() -> bool) -> Result<std::sync::MutexGuard<'_, ()>, CheckError> {
         loop {
             match self.busy.try_lock() {
@@ -440,9 +475,26 @@ impl Checks {
     }
 }
 
+/// `text` without its middle if it takes up more than `most` bytes. How a failure began
+/// and what came of it are at its ends.
+pub(crate) fn shorten(text: &str, most: usize) -> String {
+    if text.len() <= most {
+        return text.into();
+    }
+    let (mut first, mut last) = (most / 3, text.len() - (most - most / 3));
+    while !text.is_char_boundary(first) {
+        first -= 1;
+    }
+    while !text.is_char_boundary(last) {
+        last += 1;
+    }
+    format!("{}\n[... the middle is left out ...]\n{}", &text[..first], &text[last..])
+}
+
 /// `value` with every text in it fit to show: no unseen characters, and not too long.
 pub(crate) fn clean<T: Serialize + for<'a> Deserialize<'a> + Clone>(value: &T) -> T {
-    const MAX_TEXT: usize = 2000;
+    // As much as a checker may say about one failing test, with room to spare.
+    const MAX_TEXT: usize = 4000;
     const MAX_ITEMS: usize = 500;
     fn walk(v: &mut Value) {
         match v {
@@ -529,7 +581,7 @@ mod tests {
 
     #[test]
     fn advice_names_what_to_do() {
-        assert_eq!(checked(solid()).advice(false, 90), None);
+        assert_eq!(checked(solid()).advice(false, 90, 9000), None);
         let mut c = checked(Measured {
             lines_run: 5,
             not_run: vec![place(3, 5), place(8, 8)],
@@ -544,14 +596,27 @@ mod tests {
             danger: Danger::None,
             why: "nobody asked for it.".into(),
         }];
-        let text = c.advice(false, 90).unwrap();
+        let text = c.advice(false, 90, 9000).unwrap();
         assert!(text.contains("a.py:3-5: no test runs this"), "{text}");
         assert!(text.contains("a.py:8: a second look found this code not needed for the task: nobody asked for it. Remove"), "{text}");
         assert!(text.contains("a.py:2: no test fails if `x > 1` becomes `x >= 1`") && text.contains("test_x checks nothing"));
-        assert_eq!(c.advice(true, 90), None, "a part only has to pass its tests");
+        assert_eq!(c.advice(true, 90, 9000), None, "a part only has to pass its tests");
         // Once explained, it is not asked for again.
         c.explained = vec![Explained { path: "a.py".into(), line: 8, why: "w".into(), text: "".into() }];
-        assert!(!c.advice(false, 90).unwrap().contains("a.py:8"));
+        assert!(!c.advice(false, 90, 9000).unwrap().contains("a.py:8"));
+    }
+
+    #[test]
+    fn every_failure_gets_a_share_of_the_room() {
+        let failure = |n: u32| Failure { test: format!("t{n}"), why: format!("start{n} {} end{n}", "ä".repeat(3000)), before: false };
+        let m = Measured { failed: (0..7).map(failure).collect(), ..solid() };
+        let text = checked(m).advice(false, 90, 4000).unwrap();
+        assert!(text.len() < 4000, "{}", text.len());
+        for n in 0..5 {
+            assert!(text.contains(&format!("start{n} ")) && text.contains(&format!(" end{n}")), "{text}");
+        }
+        assert!(text.contains("2 more tests fail"));
+        assert_eq!(shorten("short", 5), "short");
     }
 
     #[test]
@@ -588,7 +653,7 @@ mod tests {
         let m = Measured { lost: vec!["a\u{202E}b".into(), "x".repeat(9000)], ..solid() };
         let m = clean(&m);
         assert_eq!(m.lost[0], "a⟨U+202E⟩b");
-        assert_eq!(m.lost[1].len(), 2000);
+        assert_eq!(m.lost[1].len(), 4000);
     }
 
     #[test]

@@ -919,3 +919,68 @@ fn a_part_is_only_held_to_its_tests() {
     assert_eq!(*depths.lock().unwrap(), [Depth::Tests, Depth::Full]);
     assert_eq!(check_of(&r, id).verdict, Verdict::Good);
 }
+
+#[test]
+fn an_agent_can_run_a_program_to_see_what_its_code_does() {
+    struct Echo;
+    impl Checker for Echo {
+        fn language(&self) -> &str { "e" }
+        fn finds(&self, files: &[String]) -> bool { files.iter().any(|f| f == "a") }
+        fn measures(&self, _: &str) -> bool { true }
+        fn run(&self, _: &Job, _: &dyn Fn() -> bool) -> Result<Measured, CheckError> { Ok(solid()) }
+        fn prepare(&self, _: &str, _: &Path) -> Result<String, CheckError> { unreachable!() }
+        fn try_out(&self, project: &str, at: &Path, program: &str, _: &dyn Fn() -> bool) -> Result<String, CheckError> {
+            if program == "fail" {
+                return Err(CheckError::Impossible("no tools yet".into()));
+            }
+            Ok(format!("{project} {program} {}\u{202E}", std::fs::read_to_string(at.join("a")).unwrap()))
+        }
+    }
+    let r = stepper(|n, last| match n {
+        // Before anything is changed, too.
+        0 => {
+            assert!(last.contains("You may change only: any file of the project\n"), "{last}");
+            uses(r#"{"tool":"run","code":"first"}"#)
+        }
+        1 => {
+            assert!(last.contains("p first old a"), "{last}");
+            uses(r#"{"tool":"write","path":"a","content":"new"},{"tool":"run","code":"second"},{"tool":"run","code":"fail"}"#)
+        }
+        2 => {
+            assert!(last.contains("p second new⟨U+202E⟩") && last.contains("no tools yet"), "{last}");
+            FINISHED.into()
+        }
+        _ => unreachable!(),
+    });
+    let checks = Checks { checkers: vec![Arc::new(Echo)], max_minutes: 1, max_faults: 1, min_lines: 90, send_back: 0, busy: Default::default() };
+    let r = Rig { checks: Some(Arc::new(checks)), ..r };
+    let id = r.card("change it", &["."], &[]);
+    r.run_all();
+    assert_eq!(check_of(&r, id).verdict, Verdict::Good);
+    let used: Vec<_> = r.logger.calls_for(id).unwrap().iter().flat_map(|c| c.tools.clone()).map(|t| t.tool).collect();
+    assert_eq!(used, ["run", "write", "run", "run"]);
+}
+
+#[test]
+fn an_edit_that_changes_nothing_is_an_error_and_a_repeated_step_is_warned_about() {
+    let same = || uses(r#"{"tool":"edit","path":"a","find":"old","replace":"old"}"#);
+    let r = stepper(move |n, last| match n {
+        0 => same(),
+        1 => {
+            assert!(last.contains("nothing was changed") && !last.contains("same step as before"), "{last}");
+            same()
+        }
+        2 => {
+            assert!(last.contains("the same step as before"), "{last}");
+            write_a("new")
+        }
+        3 => {
+            assert!(!last.contains("the same step as before"));
+            FINISHED.into()
+        }
+        _ => unreachable!(),
+    });
+    let id = r.card("change it", &["a"], &[]);
+    r.run_all();
+    assert!(r.get(id).question.unwrap().changes.is_some());
+}

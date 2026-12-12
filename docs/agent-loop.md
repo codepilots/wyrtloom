@@ -109,5 +109,5 @@ there too. File contents that were read are not stored again.
 
 ## What is left
 
-Tools from plugins in general. One exists: checking a project's tests, which adds the tools `check` and `explain`. See
+Tools from plugins in general. One exists: checking a project's tests, which adds the tools `check`, `run` and `explain`. See
 [checks.md](checks.md).

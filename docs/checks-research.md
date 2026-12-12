@@ -104,6 +104,26 @@ up to 11 of its 12 steps.
 It ignored what it was told. Solar Mini inspected the code in three runs. It always found it not needed, but once only "possibly"
 harmful, and then one click was enough to merge. Since then, code that is both not needed and possibly harmful needs a second click too.
 
+### Can the agent find out why a test fails?
+
+On a real card, Solar Mini wrote tests that found two bugs in a small web site, then blamed the surroundings and gave up. It had not been able
+to see why: the output of a failing test left out the middle of a long page, and it could not run anything to look. Its instructions also
+said "You may change only: ." for a card that may change everything.
+
+Then: a failure in a long text shows the part most like what was looked for, the agent can run a short program, and the instructions
+say "any file of the project". Measured with "add tests for the project" on a made-up site with the same two bugs, a wrong status and a page that
+escapes its own markup:
+
+| | Runs | Ended Good | Fixed the status | Fixed both |
+|---|---|---|---|---|
+| Before | 5 | 3 | 3 | 2 |
+| With these | 5 | 5 | 3 | 2 |
+| Also told that a test must not confirm a bug | 8 | 5 | 6 | 4 |
+
+- **These are few runs, and the model varies a lot.** The second bug was looked for by one exact way to fix it, so this may miss some.
+- **Good hides the worst case.** In 1 of 5, 2 of 5 and 1 of 8 runs the work was Good with neither bug fixed, so its tests pass on code that is wrong.
+- In one earlier run the agent repeated an edit that changed nothing, as the tool said "changed". That is an error now, and a repeated step is warned about.
+
 ## What follows for the design
 
 | Finding | Choice |

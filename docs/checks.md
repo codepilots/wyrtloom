@@ -159,6 +159,8 @@ code, or says what is wrong with the test, and a person sees both. Tests that ho
 
    > `src/shop.py:2`: no test fails if `total >= 100` becomes `total > 100`. Test a total of exactly 100.
 
+   With `{"tool":"run","code":"…"}` it can run a short program in the same sandbox, to see what the code really does. It has 30 seconds, and
+   nothing it changes is kept. The program is in the card's log.
    The agent answers a finding that needs no change with `{"tool":"explain","path":"…","line":9,"why":"…"}`.
 2. When the agent says it is done, the host makes the full check itself, whether or not the agent did. *Not built:* first a fresh model
    call lists what the request asks for, point by point, and writes tests for it. The points are shown on the card.
@@ -275,6 +277,8 @@ trait Checker {
     fn measures(&self, path: &str) -> bool;
     /// `stop` becomes true when a person stops the card.
     fn run(&self, job: &Job, stop: &dyn Fn() -> bool) -> Result<Measured, CheckError>;
+    /// Run a program of the agent in a copy of the project, and return what it printed.
+    fn try_out(&self, project: &str, at: &Path, program: &str, stop: &dyn Fn() -> bool) -> Result<String, CheckError>;
     /// Fetch what the project needs. The only step with a network, started by a person.
     fn prepare(&self, project: &str, at: &Path) -> Result<String, CheckError>;
 }
@@ -321,6 +325,8 @@ machine would be stronger, and slower.
 
 ## Limits
 
+- **Good does not mean that the code is right.** Tests can confirm a mistake. Agents are told not to write such tests, but a small model still
+  does at times: see [the trials](checks-research.md#can-the-agent-find-out-why-a-test-fails). Read what the tests expect.
 - Only question 4 looks at whether the code does what you wanted, and it is the weakest: the same model may misread
   the request twice, and a vague request gives vague tests. Examples in the request help most.
 - Linux only at first, as that is where `bwrap` works.

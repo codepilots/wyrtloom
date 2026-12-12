@@ -583,7 +583,7 @@ impl Pipeline {
                         return pause("The agent says it is done but has changed no file.".into(), finished);
                     }
                     if let (Some(checking), Some(checked)) = (&desk.checking, self.check(task_id, desk, run)?) {
-                        let advice = checked.advice(desk.branch.parent.is_some(), checking.checks.min_lines);
+                        let advice = checked.advice(desk.branch.parent.is_some(), checking.checks.min_lines, steps.room());
                         if let Some(advice) = advice.filter(|_| sent_back < checking.checks.send_back) {
                             if steps.send_back(&raw, &advice) {
                                 eprintln!("[wyrtloom] task {task_id}: the check sent the work back");
