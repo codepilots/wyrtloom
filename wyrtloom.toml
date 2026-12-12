@@ -23,6 +23,10 @@ allow_git   = false
 name     = "ollama"
 base_url = "http://localhost:11434"
 model    = "llama3.2:3b"
+# Tokens the model can take in and give out together. Agents are sent more at once if
+# this is higher, but a local model then needs more memory. Set it to what a hosted
+# model allows, for example 131072.
+context_tokens = 8192
 
 [storage]
 # The core's SQLite files. `wyrtloom serve` opens them and lends them to the
@@ -38,7 +42,14 @@ mode      = "approve"
 max_depth = 3    # levels below the card a person started
 max_parts = 5    # cards in one split
 max_cards = 20   # cards created below one starting card
-max_calls = 30   # LLM calls by that card and everything below it
+max_calls = 100  # LLM calls by that card and everything below it
+
+[agent]
+# An agent that works on a project's files goes step by step: it uses tools, sees the
+# results and goes on. Not used with a provider that can run commands (Hermes), which
+# has tools of its own. See docs/agent-loop.md.
+max_steps = 12   # LLM calls in one run; finishing is one of them
+max_tools = 8    # tools in one step
 
 [worker]
 # Cards that may run at the same time, from 1 to 8. With a local model, each needs

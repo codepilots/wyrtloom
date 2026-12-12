@@ -5,11 +5,12 @@ use std::time::Duration;
 
 use plugins::{Mode, Plugins, Wiring};
 use wyrtloom_core::frontend::{CoreHandles, ReadOnlyLog};
-use wyrtloom_config::{DelegationMode, DelegationSection};
+use wyrtloom_config::{Config, DelegationMode, DelegationSection};
 use wyrtloom_core::kanban::Limits;
 use wyrtloom_core::pipeline::{Delegation, EscalationMode, Pipeline, PipelineOutcome};
 use wyrtloom_core::profile::TaskProfile;
 use wyrtloom_core::sandbox::{ResourceLimits, SafeModule};
+use wyrtloom_core::steps::StepLimits;
 use wyrtloom_core::worker::{self, Worker};
 
 const USAGE: &str = "usage: wyrtloom [serve]
@@ -59,9 +60,7 @@ fn main() -> anyhow::Result<()> {
 
     match mode {
         Mode::Demo => demo(plugins, profile),
-        Mode::Serve => {
-            serve(plugins, profile, wiring, delegation(&cfg.delegation), cfg.worker.parallel)
-        }
+        Mode::Serve => serve(plugins, profile, wiring, &cfg),
     }
 }
 
@@ -91,9 +90,17 @@ fn serve(
     plugins: Plugins,
     mut profile: TaskProfile,
     wiring: Wiring,
-    delegation: Option<Delegation>,
-    parallel: u32,
+    cfg: &Config,
 ) -> anyhow::Result<()> {
+    let delegation = delegation(&cfg.delegation);
+    let parallel = cfg.worker.parallel;
+    // An agent with a terminal has tools and steps of its own.
+    let steps = (!plugins.runs_commands).then_some(StepLimits {
+        max_steps: cfg.agent.max_steps,
+        max_tools: cfg.agent.max_tools,
+        max_calls: cfg.delegation.max_calls,
+        context_tokens: cfg.provider.context_tokens,
+    });
     match delegation {
         None => println!("[boot] agents may not split their cards"),
         Some(d) => {
@@ -130,6 +137,7 @@ fn serve(
             agent_id: worker::agent_id("agent:wyrtloom-worker", n),
             delegation,
             workspace: plugins.workspace.clone(),
+            steps,
         },
         poll: Duration::from_millis(500),
     };
@@ -210,6 +218,7 @@ fn demo(plugins: Plugins, profile: TaskProfile) -> anyhow::Result<()> {
         agent_id:   "agent:wyrtloom-v01".into(),
         delegation: None,
         workspace: None,
+        steps: None,
     };
 
     let prompt = r#"What is 2 + 2? Answer with {"status":"done","result":"4"}"#;

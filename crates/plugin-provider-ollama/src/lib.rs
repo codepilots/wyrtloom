@@ -22,6 +22,7 @@ const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 pub struct OllamaProvider {
     base_url: String,
     client: reqwest::blocking::Client,
+    context_tokens: Option<u32>,
 }
 
 impl OllamaProvider {
@@ -37,7 +38,14 @@ impl OllamaProvider {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("failed to build HTTP client: {}", e))?;
-        Ok(Self { base_url: url, client })
+        Ok(Self { base_url: url, client, context_tokens: None })
+    }
+
+    /// Have models take in and give out this many tokens together. Left to itself,
+    /// Ollama takes fewer than most models can, and drops the start of what does not fit.
+    pub fn with_context(mut self, tokens: u32) -> Self {
+        self.context_tokens = Some(tokens);
+        self
     }
 
     /// Convenience constructor for local Ollama (always valid).
@@ -147,6 +155,8 @@ struct OllamaMessage<'a> {
 #[derive(Serialize)]
 struct OllamaOptions {
     num_predict: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    num_ctx: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -204,7 +214,7 @@ impl OllamaProvider {
             messages,
             stream: false,
             format: schema,
-            options: OllamaOptions { num_predict: req.max_output_tokens },
+            options: OllamaOptions { num_predict: req.max_output_tokens, num_ctx: self.context_tokens },
         };
 
         let url = format!("{}/api/chat", self.base_url);
@@ -417,6 +427,17 @@ mod tests {
         let (provider, server) = one_answer("200 OK", ok);
         provider.generate(hello()).unwrap();
         assert!(!server.join().unwrap().contains("format"));
+    }
+
+    #[test]
+    fn the_context_size_is_passed_on_if_it_is_set() {
+        let ok = r#"{"message":{"content":"{}"},"done":true}"#;
+        let (provider, server) = one_answer("200 OK", ok);
+        provider.generate(hello()).unwrap();
+        assert!(!server.join().unwrap().contains("num_ctx"));
+        let (provider, server) = one_answer("200 OK", ok);
+        provider.with_context(8192).generate(hello()).unwrap();
+        assert!(server.join().unwrap().contains("\"num_ctx\":8192"));
     }
 
     #[test]

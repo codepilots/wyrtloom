@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use plugin_kanban_sqlite::SqliteKanbanBoard;
@@ -18,6 +18,8 @@ use wyrtloom_core::provider::{
     ContentBlock, GenerationRequest, GenerationResponse, LlmProvider, ModelDescriptor,
     ProviderError, Usage,
 };
+use wyrtloom_core::logger::CallLogger;
+use wyrtloom_core::steps::StepLimits;
 use wyrtloom_core::types::TaskId;
 use wyrtloom_core::worker::{agent_id, Worker};
 use wyrtloom_core::workspace::{self, Workspace};
@@ -51,6 +53,8 @@ struct Rig {
     board: Arc<SqliteKanbanBoard>,
     workspace: Arc<GitWorkspace>,
     provider: Arc<Scripted>,
+    logger: Arc<SqliteCallLogger>,
+    steps: Option<StepLimits>,
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -78,6 +82,8 @@ fn rig(reply: impl Fn(&str) -> String + Send + Sync + 'static) -> Rig {
         board: Arc::new(SqliteKanbanBoard::in_memory().unwrap()),
         workspace: Arc::new(GitWorkspace::open(&[project]).unwrap()),
         provider: Arc::new(Scripted { reply: Box::new(reply), seen: Mutex::new(vec![]) }),
+        logger: Arc::new(SqliteCallLogger::in_memory().unwrap()),
+        steps: None,
         dir,
     }
 }
@@ -88,7 +94,7 @@ impl Rig {
             pipeline: Pipeline {
                 kanban: self.board.clone(),
                 provider: self.provider.clone(),
-                logger: Arc::new(SqliteCallLogger::in_memory().unwrap()),
+                logger: self.logger.clone(),
                 escalation: EscalationMode::Save,
                 profile: TaskProfile::default_v01(),
                 agent_id: agent_id("agent:w", n),
@@ -98,6 +104,7 @@ impl Rig {
                     max_calls: 30,
                 }),
                 workspace: Some(self.workspace.clone()),
+                steps: self.steps,
             },
             poll: Duration::from_millis(5),
         }
@@ -324,4 +331,273 @@ fn after_a_crash_the_files_are_free_and_a_merge_can_be_repeated() {
     r.merge(id);
     assert_eq!(r.get(id).state, TaskState::Done);
     assert_eq!(git(r.dir.path(), &["rev-parse", MAIN]), merged);
+}
+
+// ── Steps with tools ────────────────────────────────────────────────────────
+
+const STEPS: StepLimits =
+    StepLimits { max_steps: 6, max_tools: 5, max_calls: 50, context_tokens: 32_768 };
+const FINISHED: &str = r#"{"status":"done","result":"ok"}"#;
+
+/// Like [`rig`], for an agent that uses tools. The script also gets the number of the
+/// call, from 0.
+fn stepper(reply: impl Fn(usize, &str) -> String + Send + Sync + 'static) -> Rig {
+    let calls = AtomicUsize::new(0);
+    let r = rig(move |last| reply(calls.fetch_add(1, Ordering::SeqCst), last));
+    Rig { steps: Some(STEPS), ..r }
+}
+
+fn uses(tools: &str) -> String {
+    format!(r#"{{"status":"use","tools":[{tools}]}}"#)
+}
+
+#[test]
+fn an_agent_uses_tools_sees_the_results_and_corrects_itself() {
+    let r = stepper(|n, last| match n {
+        0 => {
+            assert!(last.starts_with("change it") && last.contains("You may change only: a"));
+            uses(r#"{"tool":"search","text":"OLD"},{"tool":"read","path":"b"}"#)
+        }
+        1 => {
+            assert!(last.contains("a:1: old a") && last.contains("b:1: old b"), "{last}");
+            assert!(last.contains(r#""content":"old b\n""#) && !last.contains("old c"));
+            uses(r#"{"tool":"edit","path":"a","find":"odl","replace":"new"}"#)
+        }
+        2 => {
+            assert!(last.contains("the text to find is not there") && last.contains("old a"));
+            uses(r#"{"tool":"edit","path":"a","find":"old","replace":"new"},{"tool":"read","path":"a"}"#)
+        }
+        _ => {
+            assert!(last.matches("new a").count() == 2, "a tool sees what the one before did");
+            FINISHED.into()
+        }
+    });
+    let id = r.card("change it", &["a"], &["b"]);
+    r.run_all();
+    assert_eq!(r.get(id).question.as_ref().unwrap().reason, "Changes to 1 file are ready to be merged.");
+    r.merge(id);
+    assert_eq!(r.merged("a"), "new a");
+
+    let calls = r.logger.calls_for(id).unwrap();
+    let used: Vec<Vec<_>> = calls
+        .iter()
+        .map(|c| c.tools.iter().map(|t| (t.tool.as_str(), t.target.as_str(), t.error.is_none())).collect())
+        .collect();
+    assert_eq!(used[0], [("search", "OLD", true), ("read", "b", true)]);
+    assert_eq!(used[1], [("edit", "a", false)]);
+    assert!(used[3].is_empty());
+    assert!(!format!("{:?}", calls[1].tools).contains("old a"), "contents stay out of the log");
+}
+
+#[test]
+fn no_tool_reaches_past_the_cards_files() {
+    const OUTSIDE: [&str; 9] =
+        ["c", "./c", "a/../c", "../x", "/etc/passwd", ".git/config", "A", "a/.git/x", "deep/c"];
+    let r = stepper(|n, last| {
+        assert!(!last.contains("old c") && !last.contains("secret"), "{last}");
+        if n > 0 {
+            assert!(!last.contains("\"result\""), "{last}");
+        }
+        let Some(path) = OUTSIDE.get(n) else { return r#"{"status":"blocked","reason":"no"}"#.into() };
+        // `b` may be seen but not changed.
+        uses(&format!(
+            r#"{{"tool":"read","path":"{path}"}},{{"tool":"write","path":"{path}","content":"x"}},
+               {{"tool":"edit","path":"{path}","find":"old","replace":"x"}},
+               {{"tool":"delete","path":"{path}"}},{{"tool":"delete","path":"b"}}"#
+        ))
+    });
+    let r = Rig { steps: Some(StepLimits { max_steps: 20, ..STEPS }), ..r };
+    std::fs::create_dir(r.dir.path().join("deep")).unwrap();
+    std::fs::write(r.dir.path().join("deep/c"), "secret").unwrap();
+    git(r.dir.path(), &["add", "."]);
+    git(r.dir.path(), &["commit", "-qm", "c"]);
+    let id = r.card("go", &["a"], &["b"]);
+    r.run_all();
+    assert_eq!(r.get(id).question.unwrap().reason, "no");
+    let branch = format!("wyrtloom/card-{id}");
+    assert_eq!(git(r.dir.path(), &["diff", "--name-only", "main", &branch]), "");
+
+    // Nor do the tools that take no file.
+    let r = stepper(|n, last| match n {
+        0 => uses(r#"{"tool":"list","path":"."},{"tool":"list","path":""},{"tool":"search","text":"old"}"#),
+        _ => {
+            assert!(last.contains("old a") && !last.contains("old b") && !last.contains(r#""b""#), "{last}");
+            FINISHED.into()
+        }
+    });
+    r.card("go", &[], &["a"]);
+    r.run_all();
+    assert_eq!(r.provider.seen.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_run_ends_at_its_limit_and_can_go_on_with_what_it_did() {
+    let r = stepper(|n, last| {
+        if n == 5 {
+            assert!(last.contains("This is your last reply"));
+        }
+        if n == 6 {
+            assert!(last.contains("already have your earlier changes") && last.contains("v5"), "{last}");
+            return FINISHED.into();
+        }
+        uses(&format!(r#"{{"tool":"write","path":"a","content":"v{n}\n"}}"#))
+    });
+    let id = r.card("go", &["a"], &[]);
+    r.run_all();
+    let question = r.get(id).question.unwrap();
+    assert!(question.can_retry && question.reason.contains("all its 6 replies"), "{question:?}");
+    assert_eq!(r.provider.seen.lock().unwrap().len(), 6);
+    assert!(r.get(id).holds_files);
+    r.board.answer(id, question.id, "human:a".into(), HumanResponse::Chose("retry".into())).unwrap();
+    r.run_all();
+    r.merge(id);
+    assert_eq!(r.merged("a"), "v5");
+}
+
+#[test]
+fn an_agent_that_goes_round_in_circles_is_stopped() {
+    let r = stepper(|_, _| uses(r#"{"tool":"read","path":"a"}"#));
+    let id = r.card("go", &["a"], &[]);
+    r.run_all();
+    assert!(r.get(id).question.unwrap().reason.contains("repeating"));
+    assert_eq!(r.provider.seen.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn an_unusable_reply_is_sent_back_a_few_times() {
+    let r = stepper(|n, last| match n {
+        0 => r#"{"status":"use","tools":[{"tool":"shell","path":"ls"}]}"#.into(),
+        1 => {
+            assert!(last.contains("could not be used") && last.contains("shell"), "{last}");
+            "{\"status\":".into()
+        }
+        _ => FINISHED.into(),
+    });
+    let id = r.card("look", &[], &["a"]);
+    r.run_all();
+    assert_eq!(r.get(id).state, TaskState::Done);
+
+    let r = stepper(|_, _| "nonsense".into());
+    let id = r.card("look", &[], &["a"]);
+    r.run_all();
+    assert!(r.get(id).question.unwrap().reason.contains("no JSON object"));
+    assert_eq!(r.provider.seen.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn an_agent_that_is_done_too_soon_is_reminded_once() {
+    let r = stepper(|n, last| {
+        assert_eq!(n == 1, last.contains("No file has been changed"));
+        FINISHED.into()
+    });
+    let id = r.card("go", &["a"], &[]);
+    r.run_all();
+    assert_eq!(r.get(id).state, TaskState::Done);
+    assert_eq!(r.provider.seen.lock().unwrap().len(), 2);
+
+    // With no reply left to remind it in, a person is told.
+    let r = stepper(|n, _| match n {
+        5 => FINISHED.into(),
+        n => uses(&format!(r#"{{"tool":"read","path":"a","line":{}}}"#, n + 1)),
+    });
+    let id = r.card("go", &["a"], &[]);
+    r.run_all();
+    assert!(r.get(id).question.unwrap().reason.contains("changed no file"));
+}
+
+#[test]
+fn a_person_can_stop_a_running_card_and_let_it_go_on() {
+    let target: Arc<OnceLock<(Arc<SqliteKanbanBoard>, TaskId)>> = Arc::default();
+    let shared = target.clone();
+    let r = stepper(move |n, last| match n {
+        0 => uses(r#"{"tool":"write","path":"a","content":"kept\n"}"#),
+        1 => {
+            let (board, id) = shared.get().unwrap();
+            board.cancel(*id, "human:b".into()).unwrap();
+            board.cancel(*id, "human:b".into()).unwrap();
+            assert!(board.get(*id).unwrap().stopping);
+            // It comes too late to be carried out.
+            uses(r#"{"tool":"write","path":"a","content":"too late\n"}"#)
+        }
+        _ => {
+            assert!(last.contains("kept") && last.contains("be quick"), "{last}");
+            FINISHED.into()
+        }
+    });
+    let id = r.card("go", &["a"], &[]);
+    target.set((r.board.clone(), id)).ok().unwrap();
+    r.run_all();
+    let task = r.get(id);
+    assert!(task.state == TaskState::Blocked && !task.stopping);
+    assert_eq!(task.history.iter().filter(|h| h.reason.as_deref() == Some("asked to stop")).count(), 1);
+    let question = task.question.unwrap();
+    assert!(question.reason.starts_with("Stopped by a person") && question.can_retry);
+    r.board.answer(id, question.id, "human:a".into(), HumanResponse::FreeText("be quick".into())).unwrap();
+    r.run_all();
+    r.merge(id);
+    assert_eq!(r.merged("a"), "kept");
+}
+
+#[test]
+fn a_large_folder_is_named_and_looked_into() {
+    let r = stepper(|n, last| match n {
+        0 => {
+            assert!(last.contains("src/f29") && !last.contains("needle") && last.contains(r#""not there yet":["new"]"#), "{last}");
+            uses(r#"{"tool":"search","text":"needle"},{"tool":"read","path":"src/big"}"#)
+        }
+        1 => {
+            assert!(last.contains("src/f7:1: needle") && last.contains("read on from line"));
+            assert!(last.len() < 40_000);
+            uses(r#"{"tool":"read","path":"src/big","line":9000},{"tool":"write","path":"new","content":"n\n"}"#)
+        }
+        _ => {
+            assert!(last.contains("line 9000\\n") && last.contains("written"));
+            FINISHED.into()
+        }
+    });
+    std::fs::create_dir(r.dir.path().join("src")).unwrap();
+    for n in 0..30 {
+        let text = if n == 7 { "needle" } else { "hay" };
+        std::fs::write(r.dir.path().join(format!("src/f{n}")), text).unwrap();
+    }
+    let big: String = (1..=9000).map(|n| format!("line {n}\n")).collect();
+    std::fs::write(r.dir.path().join("src/big"), big).unwrap();
+    std::fs::write(r.dir.path().join("src/picture"), [0, 159, 146, 150]).unwrap();
+    git(r.dir.path(), &["add", "."]);
+    git(r.dir.path(), &["commit", "-qm", "c"]);
+    let id = r.card("go", &["src", "new"], &[]);
+    r.run_all();
+    assert!(r.get(id).question.unwrap().changes.is_some());
+}
+
+#[test]
+fn parts_can_use_tools_and_start_from_what_their_card_did() {
+    let r = stepper(|_, last| {
+        if last.starts_with("whole") {
+            uses(r#"{"tool":"write","path":"a","content":"by whole\n"}"#)
+        } else if last.contains("written") && last.contains("\"a\"") {
+            r#"{"status":"delegate","tasks":[{"title":"B","prompt":"part b","files":["b"],"reads":["a"]}]}"#.into()
+        } else if last.starts_with("part b") {
+            assert!(last.contains("by whole"), "{last}");
+            uses(r#"{"tool":"write","path":"b","content":"by part\n"}"#)
+        } else {
+            FINISHED.into()
+        }
+    });
+    let id = r.card("whole", &["a", "b"], &[]);
+    r.run_all();
+    r.merge(id);
+    assert_eq!((r.merged("a"), r.merged("b")), ("by whole".into(), "by part".into()));
+}
+
+#[test]
+fn calls_are_limited_without_delegation_too() {
+    let r = stepper(|n, _| uses(&format!(r#"{{"tool":"read","path":"a","line":{}}}"#, n + 1)));
+    let id = r.card("go", &["a"], &[]);
+    let mut worker = r.worker(1);
+    worker.pipeline.delegation = None;
+    worker.pipeline.steps = Some(StepLimits { max_calls: 2, ..STEPS });
+    worker.run_next().unwrap();
+    assert!(r.get(id).block_reason.unwrap().reason.contains("used up"));
+    assert_eq!(r.provider.seen.lock().unwrap().len(), 2);
 }

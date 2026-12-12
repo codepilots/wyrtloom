@@ -2,6 +2,23 @@
 
 ---
 
+## Agents that work in steps (2026-12-12)
+
+- **An agent can use several tools and act on the results.** On a card with files it can list, search, read, edit,
+  write and delete, see what happened, and go on until it is done. It still reaches only the card's files, and a
+  person still merges the result. Design, limits and security review: `docs/agent-loop.md`.
+- **A card may name a folder of any size.** Small files are still sent at once, others are looked into.
+- **A running card can be stopped**, and go on later. Changes made so far are kept.
+- **The card shows each step**: the tools, what they were used on, and what failed.
+- **`[agent]` in `wyrtloom.toml`** limits steps and tools. **`[provider] context_tokens`** says how much the model can
+  take, 8192 by default, and is passed on to Ollama.
+- Not used with a provider that can run commands (Hermes), which has tools of its own.
+
+**Behaviour change:** `max_calls` is now 100 by default (was 30), as each step is a call. `Workspace` plugins need
+`list`, `search` and `text`.
+
+---
+
 ## Seeing what the model replied (2026-12-12)
 
 - **Every reply is kept in the call log**, word for word, and shown on the card to Operators. Existing

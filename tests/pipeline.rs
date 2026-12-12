@@ -129,6 +129,7 @@ fn rig(
             agent_id: "agent:test".into(),
             delegation: None,
             workspace: None,
+            steps: None,
         },
     }
 }

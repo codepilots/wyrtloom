@@ -62,7 +62,7 @@ mode      = "approve"   # "off", "approve" or "auto"
 max_depth = 3           # levels below the card a person started
 max_parts = 5           # cards in one plan
 max_cards = 20          # cards created below one starting card
-max_calls = 30          # LLM calls by that card and everything below it
+max_calls = 100         # LLM calls by that card and everything below it
 ```
 
 - All but `max_parts` count over the whole tree, so splitting further never buys more.
@@ -148,7 +148,7 @@ parents and children, and shows progress on the parent.
 - **An approver can be worn down.** Many plans in a row invite approving without reading. The
   limits hold regardless.
 - `max_calls` counts calls, not tokens or money.
-- A running child cannot be interrupted, here or for any card.
+- Stopping a parent does not stop a child that is already running. Stop that one itself.
 - What Hermes delegates to its own sub-agents is invisible to the board and to these limits.
 - **The model must cope.** Small local models plan badly. Ollama also ran with a 4096-token context in
   our tests, which five results of 4 KiB overflow, so local use needs a larger context or fewer parts.

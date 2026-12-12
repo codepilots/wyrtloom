@@ -14,6 +14,10 @@ use thiserror::Error;
 pub const MAX_FILES: usize = 20;
 /// Most bytes of file contents a card may be sent, and of changes taken back.
 pub const MAX_FILE_BYTES: usize = 64 * 1024;
+/// Largest file that an agent may read or edit piece by piece.
+pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
+/// Most lines that one search returns.
+pub const MAX_FOUND: usize = 100;
 const MAX_PATH_BYTES: usize = 500;
 
 /// A Git repository that cards may work on.
@@ -48,6 +52,23 @@ pub struct FileText {
     pub path: String,
     /// `None` if there is no such file yet.
     pub content: Option<String>,
+}
+
+/// A file on a branch, without its contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileInfo {
+    pub path: String,
+    pub size: usize,
+}
+
+/// A line that a search found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Found {
+    pub path: String,
+    /// Counted from 1.
+    pub line: usize,
+    /// Cut if it is very long.
+    pub text: String,
 }
 
 /// A whole file to write, or to delete if `content` is `None`.
@@ -103,6 +124,22 @@ pub trait Workspace: Send + Sync {
     /// The text files at `paths`, with folders expanded, all from one commit.
     /// Refuses more than [`MAX_FILES`] or [`MAX_FILE_BYTES`].
     fn read(&self, branch: &Branch, paths: &[String]) -> Result<Vec<FileText>, WorkspaceError>;
+
+    /// The ordinary files at or below `paths`, in order of their names.
+    fn list(&self, branch: &Branch, paths: &[String]) -> Result<Vec<FileInfo>, WorkspaceError>;
+
+    /// The lines of text files at or below `paths` that contain `text`, taken
+    /// literally but without regard to case. At most [`MAX_FOUND`], fewer per file.
+    fn search(
+        &self,
+        branch: &Branch,
+        paths: &[String],
+        text: &str,
+    ) -> Result<Vec<Found>, WorkspaceError>;
+
+    /// The text file at `path`, or `None` if there is nothing. Refuses anything else,
+    /// and more than [`MAX_TEXT_BYTES`].
+    fn text(&self, branch: &Branch, path: &str) -> Result<Option<String>, WorkspaceError>;
 
     /// Record `writes` on the branch as one step.
     fn commit(

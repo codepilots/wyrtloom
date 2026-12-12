@@ -83,6 +83,9 @@ pub struct Task {
     /// The card a requested run waits for, because they need the same files.
     #[serde(default)]
     pub waiting_for_files: Option<TaskId>,
+    /// Whether a person has asked to stop it while it runs.
+    #[serde(default)]
+    pub stopping: bool,
 }
 
 /// Files of a project that a card works on. See `docs/git-and-locks.md`.
@@ -571,8 +574,10 @@ pub trait KanbanBoard: Send + Sync {
     }
 
     /// Take back a run that has not started, or stop a card that waits for its
-    /// parts, along with everything below it (v0.5.0). Cards that are already
-    /// running finish, but no longer resume anything.
+    /// parts, along with everything below it (v0.5.0). Parts that are already
+    /// running finish, but no longer resume anything. A running card itself is marked
+    /// as [stopping](Task::stopping), and its worker ends the run after the current LLM
+    /// call (v0.6.0).
     fn cancel(&self, id: TaskId, actor: ActorId) -> Result<(), KanbanError> {
         let _ = (id, actor);
         Err(KanbanError::Storage("cancelling not supported by this board".into()))

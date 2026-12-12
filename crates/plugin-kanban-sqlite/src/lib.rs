@@ -95,6 +95,8 @@ impl SqliteKanbanBoard {
             // The project files it works on, and whether it holds them.
             ("work", "TEXT"),
             ("locked", "INTEGER NOT NULL DEFAULT 0"),
+            // Whether a person wants its run to end.
+            ("stopping", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             let exists: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name = ?1)",
@@ -349,6 +351,14 @@ impl KanbanBoard for SqliteKanbanBoard {
             let task = get_inner(conn, id)?;
             if links(conn, id)?.waiting_split.is_some() {
                 return cancel_card(conn, &task, &actor, "stopped by human");
+            }
+            if task.state == TaskState::Running {
+                if task.stopping {
+                    return Ok(());
+                }
+                exec(conn, "UPDATE tasks SET stopping = 1 WHERE id = ?1", params![id.to_string()])?;
+                let note = Some("asked to stop".to_string());
+                return record(conn, id, &task.state, &task.state, actor, note);
             }
             let note = Some("run cancelled".to_string());
             if task.run_when_ready {
@@ -1014,7 +1024,7 @@ fn transition_inner(
         // also gives up the task's files, except to start the run they were taken for.
         "UPDATE tasks SET state = ?1, actor = NULL, block_reason = NULL, run_requested_at = NULL,
                           question = NULL, checkpoint = NULL, waiting_split = NULL,
-                          run_when_ready = NULL,
+                          run_when_ready = NULL, stopping = 0,
                           locked = CASE WHEN ?1 = 'Running' THEN locked ELSE 0 END
          WHERE id = ?2",
         params![format!("{:?}", to), id.to_string()],
@@ -1143,11 +1153,17 @@ fn get_inner(conn: &Connection, id: TaskId) -> Result<Task, KanbanError> {
         Some(work) if queued => waits_for(conn, id, work)?,
         _ => None,
     };
+    let running = state == TaskState::Running;
     let work_files = work.as_ref().is_some_and(|w| !w.files.is_empty());
     Ok(Task {
         id, title, state, actor, depends_on, block_reason, history, created_at, prompt, result,
         run_requested, question, run_when_ready, work, waiting_for_files,
         holds_files: work_files && is_locked(conn, id)?,
+        // It says nothing about a card that has ended its run since.
+        stopping: running
+            && conn
+                .query_row("SELECT stopping FROM tasks WHERE id = ?1", [id.to_string()], |r| r.get(0))
+                .map_err(|e| KanbanError::Storage(format!("stopping (code {})", sqlite_code(&e))))?,
         parent: parent.as_deref().map(parse_id).transpose()?,
         waiting_for: ids(
             conn,

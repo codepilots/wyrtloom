@@ -6,7 +6,7 @@
 ///         silently mapping to Completed.
 use rusqlite::{params, Connection};
 use std::sync::{Mutex, MutexGuard};
-use wyrtloom_core::logger::{CallLog, CallLogger, CallOutcome, LogError};
+use wyrtloom_core::logger::{CallLog, CallLogger, CallOutcome, LogError, ToolUse};
 use wyrtloom_core::storage::validate_db_path;
 use wyrtloom_core::types::{TaskId, Timestamp};
 
@@ -59,13 +59,16 @@ impl SqliteCallLogger {
                 outcome       TEXT NOT NULL,
                 outcome_detail TEXT,
                 at            TEXT NOT NULL,
-                output        TEXT
+                output        TEXT,
+                tools         TEXT
             );
             CREATE INDEX IF NOT EXISTS call_logs_by_task ON call_logs (task_id);",
         )?;
-        // Databases from before replies were kept.
-        if conn.prepare("SELECT output FROM call_logs").is_err() {
-            conn.execute_batch("ALTER TABLE call_logs ADD COLUMN output TEXT")?;
+        // Databases from before these were kept.
+        for column in ["output", "tools"] {
+            if conn.prepare(&format!("SELECT {column} FROM call_logs")).is_err() {
+                conn.execute_batch(&format!("ALTER TABLE call_logs ADD COLUMN {column} TEXT"))?;
+            }
         }
         Ok(())
     }
@@ -79,7 +82,8 @@ impl SqliteCallLogger {
                         input_tokens, output_tokens,
                         cost_microdollars, cost_currency,
                         outcome, outcome_detail, at,
-                        CASE WHEN ?1 IS NULL THEN NULL ELSE output END
+                        CASE WHEN ?1 IS NULL THEN NULL ELSE output END,
+                        CASE WHEN ?1 IS NULL THEN NULL ELSE tools END
                  FROM call_logs WHERE ?1 IS NULL OR task_id = ?1 ORDER BY id",
             )
             .map_err(|_| LogError::Storage("prepare failed".into()))?;
@@ -99,6 +103,7 @@ impl SqliteCallLogger {
                     row.get::<_, Option<String>>(9)?,
                     row.get::<_, String>(10)?,
                     row.get::<_, Option<String>>(11)?,
+                    row.get::<_, Option<String>>(12)?,
                 ))
             })
             .map_err(|_| LogError::Storage("query failed".into()))?;
@@ -108,7 +113,7 @@ impl SqliteCallLogger {
             let (task_id_str, profile, provider, model,
                  input_tokens, output_tokens,
                  cost_microdollars, cost_currency,
-                 outcome_str, outcome_detail, at_str, output) =
+                 outcome_str, outcome_detail, at_str, output, tools) =
                 row.map_err(|_| LogError::Storage("row read failed".into()))?;
 
             let task = task_id_str
@@ -143,10 +148,19 @@ impl SqliteCallLogger {
                 outcome,
                 at,
                 output,
+                tools: match tools {
+                    Some(json) => serde_json::from_str(&json)
+                        .map_err(|_| LogError::Storage("integrity error: malformed tools".into()))?,
+                    None => vec![],
+                },
             });
         }
         Ok(logs)
     }
+}
+
+fn to_json(tools: &[ToolUse]) -> Result<String, LogError> {
+    serde_json::to_string(tools).map_err(|_| LogError::Storage("serialisation failed".into()))
 }
 
 impl CallLogger for SqliteCallLogger {
@@ -156,6 +170,18 @@ impl CallLogger for SqliteCallLogger {
 
     fn calls_for(&self, task: TaskId) -> Result<Vec<CallLog>, LogError> {
         self.select(Some(task))
+    }
+
+    fn record_tools(&self, task: TaskId, tools: &[ToolUse]) -> Result<(), LogError> {
+        let json = to_json(tools)?;
+        self.lock()?
+            .execute(
+                "UPDATE call_logs SET tools = ?1
+                 WHERE id = (SELECT MAX(id) FROM call_logs WHERE task_id = ?2)",
+                params![json, task.to_string()],
+            )
+            .map_err(|_| LogError::Storage("update failed".into()))?;
+        Ok(())
     }
 
     fn record(&self, entry: CallLog) -> Result<(), LogError> {
@@ -170,14 +196,19 @@ impl CallLogger for SqliteCallLogger {
             None    => (None, None),
         };
 
+        let tools = match &entry.tools[..] {
+            [] => None,
+            tools => Some(to_json(tools)?),
+        };
+
         self.lock()?
             .execute(
                 "INSERT INTO call_logs
                  (task_id, profile, provider, model,
                   input_tokens, output_tokens,
                   cost_microdollars, cost_currency,
-                  outcome, outcome_detail, at, output)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                  outcome, outcome_detail, at, output, tools)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
                 params![
                     entry.task.to_string(),
                     entry.profile,
@@ -191,6 +222,7 @@ impl CallLogger for SqliteCallLogger {
                     outcome_detail,
                     entry.at.0.to_rfc3339(),
                     entry.output,
+                    tools,
                 ],
             )
             .map_err(|_| LogError::Storage("insert failed".into()))?;
@@ -220,6 +252,7 @@ mod tests {
             outcome,
             at: Timestamp::now(),
             output: None,
+            tools: vec![],
         }
     }
 
@@ -286,6 +319,22 @@ mod tests {
     }
 
     #[test]
+    fn tools_are_kept_with_the_last_reply_of_their_task() {
+        let l = logger();
+        let (mine, other) = (sample(CallOutcome::Completed), sample(CallOutcome::Completed));
+        let (task, other_task) = (mine.task, other.task);
+        l.record(mine.clone()).unwrap();
+        l.record(mine).unwrap();
+        l.record(other).unwrap();
+        let used = [ToolUse { tool: "read".into(), target: "a".into(), error: Some("gone".into()) }];
+        l.record_tools(task, &used).unwrap();
+        let calls = l.calls_for(task).unwrap();
+        assert!(calls[0].tools.is_empty() && calls[1].tools == used);
+        assert!(l.calls_for(other_task).unwrap()[0].tools.is_empty());
+        assert!(l.all_logs().unwrap().iter().all(|c| c.tools.is_empty()));
+    }
+
+    #[test]
     fn a_log_from_before_replies_were_kept_still_opens() {
         let path = std::env::temp_dir().join(format!("wyrtloom-log-{}.db", Uuid::new_v4()));
         let entry = sample(CallOutcome::Completed);
@@ -293,7 +342,7 @@ mod tests {
         {
             let l = SqliteCallLogger::open(path.to_str().unwrap()).unwrap();
             l.record(entry).unwrap();
-            l.lock().unwrap().execute_batch("ALTER TABLE call_logs DROP COLUMN output").unwrap();
+            l.lock().unwrap().execute_batch("ALTER TABLE call_logs DROP COLUMN output; ALTER TABLE call_logs DROP COLUMN tools").unwrap();
         }
         for _ in 0..2 {
             let l = SqliteCallLogger::open(path.to_str().unwrap()).unwrap();

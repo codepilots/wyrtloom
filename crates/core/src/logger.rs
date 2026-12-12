@@ -23,6 +23,20 @@ pub struct CallLog {
     /// wrong. `None` if there was no reply, or if it was left out of a listing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
+    /// The tools that were run for this reply. Left out of a listing, like `output`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ToolUse>,
+}
+
+/// One tool that an agent used in a step, and how that went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolUse {
+    pub tool: String,
+    /// The path or text it was used on. The model's words: show it as plain text.
+    pub target: String,
+    /// Why it did nothing, if so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Most of one reply that is kept, in bytes.
@@ -39,13 +53,18 @@ pub enum LogError {
 pub trait CallLogger: Send + Sync {
     fn record(&self, entry: CallLog) -> Result<(), LogError>;
 
-    /// Return all recorded call logs, without `output`. Implementations that do not retain
+    /// Note the tools that were run for the last reply recorded for `task`.
+    fn record_tools(&self, _task: TaskId, _tools: &[ToolUse]) -> Result<(), LogError> {
+        Ok(())
+    }
+
+    /// Return all recorded call logs, without `output` and `tools`. Implementations that do not retain
     /// readable history (e.g. write-only sinks) return an empty vec by default.
     fn all_logs(&self) -> Result<Vec<CallLog>, LogError> {
         Ok(Vec::new())
     }
 
-    /// The calls made for one task, oldest first, with `output`.
+    /// The calls made for one task, oldest first, with `output` and `tools`.
     fn calls_for(&self, _task: TaskId) -> Result<Vec<CallLog>, LogError> {
         Ok(Vec::new())
     }
@@ -67,6 +86,7 @@ mod tests {
             outcome: CallOutcome::Completed,
             at: Timestamp::now(),
             output: None,
+            tools: vec![],
         }
     }
 

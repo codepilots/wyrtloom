@@ -61,7 +61,7 @@ The contract ids and their v0.1 floor versions come from
 - **Contract id / version:** `wyrtloom.kanban` — floor `0.1.0`; `plugin-kanban-sqlite`
   **declares `0.6.0`** (`0.2.0` added the defaulted `list`; `0.3.0` run requests and stored
   results; `0.4.0` questions and answers; `0.5.0` delegation and waiting runs;
-  `0.6.0` project files and locks).
+  `0.6.0` project files and locks, and stopping a running card).
 - **Source:** `kanban.rs`
 - **Implemented by:** `plugin-kanban-sqlite`
 
@@ -533,6 +533,8 @@ pub enum ClientAuthError {
 ```rust
 pub trait CallLogger: Send + Sync {
     fn record(&self, entry: CallLog) -> Result<(), LogError>;
+    /// Note the tools that were run for the task's last reply. Defaulted to nothing.
+    fn record_tools(&self, task: TaskId, tools: &[ToolUse]) -> Result<(), LogError>;
 
     /// Implementations that do not retain readable history return an empty vec.
     /// Entries come without `output`.
@@ -747,6 +749,9 @@ pub trait Workspace: Send + Sync {
     /// All or nothing; defaulted to a refusal.
     fn set_projects(&self, projects: &[Project]) -> Result<(), WorkspaceError>;
     fn open(&self, branch: &Branch, fresh: bool) -> Result<(), WorkspaceError>;
+    fn list(&self, branch: &Branch, paths: &[String]) -> Result<Vec<FileInfo>, WorkspaceError>;
+    fn search(&self, branch: &Branch, paths: &[String], text: &str) -> Result<Vec<Found>, WorkspaceError>;
+    fn text(&self, branch: &Branch, path: &str) -> Result<Option<String>, WorkspaceError>;
     fn read(&self, branch: &Branch, paths: &[String]) -> Result<Vec<FileText>, WorkspaceError>;
     fn commit(&self, branch: &Branch, writes: &[FileWrite], message: &str)
         -> Result<(), WorkspaceError>;

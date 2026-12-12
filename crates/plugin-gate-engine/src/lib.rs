@@ -352,6 +352,7 @@ impl<'a> GateEngine<'a> {
             outcome,
             at: Timestamp::now(),
             output: None,
+            tools: vec![],
         };
         // `?` converts LogError → GateError::Audit via the `From` impl.
         self.logger.record(entry)?;

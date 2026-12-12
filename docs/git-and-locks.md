@@ -102,6 +102,8 @@ path = "/home/me/wyrtloom"   # an existing Git repository
 base = "main"                # followed, never written to
 ```
 
+With tools ([agent-loop.md](agent-loop.md)) an agent can look into more than it is sent.
+
 Off until a project is listed. It also needs `allow_git = true`. At most 20 files and 64 KiB are sent
 to a card, and 64 KiB taken back.
 

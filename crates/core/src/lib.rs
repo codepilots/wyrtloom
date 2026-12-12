@@ -15,6 +15,7 @@ pub mod profile;
 pub mod provider;
 pub mod sandbox;
 pub mod security;
+pub mod steps;
 pub mod storage;
 pub mod types;
 pub mod users;

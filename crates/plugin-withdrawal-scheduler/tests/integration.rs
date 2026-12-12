@@ -51,6 +51,7 @@ fn practice_to_log(task: TaskId, actor: &ActorId, event: &PracticeEvent, at: Tim
         outcome: CallOutcome::Partial(detail),
         at,
         output: None,
+        tools: vec![],
     }
 }
 

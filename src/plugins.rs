@@ -80,6 +80,8 @@ pub struct Plugins {
     pub escalation: Arc<dyn HumanEscalation>,
     /// Present when serving with the plugin enabled, even if there are no projects yet.
     pub workspace: Option<Arc<dyn Workspace>>,
+    /// Whether the provider is an agent that can run commands itself.
+    pub runs_commands: bool,
     /// Present when serving with a frontend enabled.
     pub frontend: Option<Arc<dyn Frontend>>,
     /// Held while serving: one worker per board, and one writer of the frontend's
@@ -149,7 +151,8 @@ static CATALOG: &[Builtin] = &[
         has_settings: false,
         needs: |w, _| provider_needs(w, "ollama"),
         construct: Construct::Provider(|w| {
-            Ok(Arc::new(OllamaProvider::new(w.provider.base_url.clone()).map_err(|e| anyhow!(e))?))
+            let ollama = OllamaProvider::new(w.provider.base_url.clone()).map_err(|e| anyhow!(e))?;
+            Ok(Arc::new(ollama.with_context(w.provider.context_tokens)))
         }),
     },
     Builtin {
@@ -372,6 +375,7 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
     let lock = serving.then(|| lock_board(wiring)).transpose()?;
     let plugins = Plugins {
         lock,
+        runs_commands,
         // First, so that a missing API key is reported before databases are created.
         provider: start(provider, wiring)?,
         kanban: start(kanban, wiring)?,
