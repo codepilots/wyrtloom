@@ -31,6 +31,8 @@ each component documents itself in its own repo (linked below).
 - **[delegation.md](delegation.md)** — cards that create cards
 - **[git-and-locks.md](git-and-locks.md)** — a Git branch per card, and file locks: how agents change files
 - **[agent-loop.md](agent-loop.md)** — several tools in one run: how agents look around, change files and correct themselves
+- **[checks.md](checks.md)** — running and judging a project's tests, and recording the result (being built for Python), with the
+  [research behind it](checks-research.md)
 - **[development.md](development.md)** — toolchain, repo layout, per-repo build/test, and the
   test-first / code-review / security-audit conventions.
 

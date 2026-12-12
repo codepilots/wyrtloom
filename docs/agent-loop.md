@@ -109,5 +109,5 @@ there too. File contents that were read are not stored again.
 
 ## What is left
 
-The `wyrtloom.tools` contract, together with the first plugin that needs it. The suggestion is running the project's
-tests, in a sandbox without network. That runs code an agent wrote, so it gets a design of its own.
+Tools from plugins. The first is checking a project's tests, which runs code an agent wrote: see the design in
+[checks.md](checks.md).
