@@ -1,4 +1,6 @@
 # Wyrtloom configuration — single source of truth for the runtime.
+# In the repository this is the default for new installs: keep your own settings in an
+# install (scripts/install.sh), not here.
 # The demo binary (cargo run) reads this from ./wyrtloom.toml unless
 # WYRTLOOM_CONFIG points elsewhere. dashboard-api also consumes the same schema.
 

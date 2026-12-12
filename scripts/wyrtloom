@@ -1,0 +1,24 @@
+#!/bin/sh
+# Runs an installed Wyrtloom in its own folder, wherever this is called from.
+set -eu
+home=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+cd "$home"
+case "${1:-}" in
+serve)
+    # An inherited setting must not point the install at another config.
+    unset WYRTLOOM_CONFIG
+    exec bin/wyrtloom-host serve
+    ;;
+admin)
+    shift
+    exec bin/wyrtloom-admin --store dashboard-data/store.db \
+        --session-key-file dashboard-data/session.key \
+        --audit-file dashboard-data/audit.jsonl "$@"
+    ;;
+*)
+    echo "Usage: wyrtloom serve" >&2
+    echo "       wyrtloom admin --create-admin NAME | --set-password NAME | --issue-bootstrap-key" >&2
+    echo "Stop the server before using admin." >&2
+    exit 2
+    ;;
+esac

@@ -2,6 +2,14 @@
 
 ---
 
+## Installing apart from the repository (2026-12-12)
+
+- **`scripts/install.sh`** puts the programs, the config and all data in a folder of their own, `~/.wyrtloom`
+  by default, and updates them later without touching config or data. `wyrtloom.toml` in the
+  repository is now only the default for new installs.
+
+---
+
 ## Git branches, file locks and parallel cards (2026-12-12)
 
 - **Agents can change files.** A card can name a project and the files it may change. The host sends

@@ -175,9 +175,21 @@ flow.
 
 ## Running tasks and the dashboard
 
+Install it apart from this checkout, so that your settings and data are not part of the repository:
+
 ```sh
-cargo run -- serve
+scripts/install.sh                                 # into ~/.wyrtloom, or the folder you name
+~/.wyrtloom/bin/wyrtloom admin --create-admin you  # asks for a password
+~/.wyrtloom/bin/wyrtloom serve
 ```
+
+- **The folder holds everything:** the config (`wyrtloom.toml`), the databases, the session key and the audit
+  log. Only your user can open it. Back it up as a whole, with the server stopped.
+- **To update**, stop the server and run the script again. It replaces the programs and keeps your config
+  and data. The new defaults are put beside them as `wyrtloom.toml.default`; if the host refuses to start
+  over a version, take the new line from there.
+- `wyrtloom.toml` in this checkout is the default for new installs, and tests read it. Do not put your own
+  settings there. `cargo run -- serve` uses it, and is meant for development.
 
 This keeps running: it executes the tasks people request and serves the **dashboard**, a
 graphical, multi-user, RBAC-controlled view of the board, plugins, logs and audit chain. The
