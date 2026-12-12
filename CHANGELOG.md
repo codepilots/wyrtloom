@@ -2,6 +2,24 @@
 
 ---
 
+## Pipeline outcomes match the board (2026-12-12)
+
+- **"Retry" now retries.** Choosing it on an escalation used to mark the task blocked. The
+  agent is now run again, up to `pipeline::MAX_ATTEMPTS` (3) LLM calls per run; each call is
+  logged, and the option is not offered once no attempts are left.
+- **`Done` means the board says Done.** If the board refuses the transition (completion or
+  "skip"), the outcome is `Blocked` with the reason instead of a false `Done`.
+- **A lost claim no longer disturbs the run in progress.** Executing a task another worker
+  was already running marked that worker's task `Blocked`; it now returns `Blocked` to the
+  caller and leaves the board untouched.
+
+Not changed: a free-text answer to an escalation still leaves the task blocked, and the text
+is not passed to the agent.
+
+Tests: 355 across the workspace, all green (6 new, in `tests/pipeline.rs`).
+
+---
+
 ## Deny-all default security policy (2026-12-12)
 
 Closes the "`SecurityPolicy::default()` is still permissive" item on the `SECURITY.md`

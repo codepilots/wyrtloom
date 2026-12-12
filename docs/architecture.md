@@ -91,7 +91,7 @@ Storage is a plugin (`plugin-kanban-sqlite`); the contract is core.
 
 ### 2.2 The `parse → plan → execute → verify` pipeline
 
-The runner (`src/pipeline.rs`, `Pipeline::run`) does deterministic work first and calls the
+The runner (`crates/core/src/pipeline.rs`, `Pipeline::run`) does deterministic work first and calls the
 model only at genuine decision points ("pre-digestion before LLM"):
 
 1. **parse** — create the task on the board and drive it `backlog → todo → ready → claim →
@@ -103,7 +103,10 @@ model only at genuine decision points ("pre-digestion before LLM"):
 4. **verify** — parse the model's **structured JSON** output (`{"status":"done"|"blocked",…}`).
    Unparseable output is treated as blocked, not assumed successful (hardening 008). On
    success the task transitions to `Done`; on block it escalates to a human via
-   `HumanEscalation`.
+   `HumanEscalation`. Answering "retry" repeats steps 2–4, up to `MAX_ATTEMPTS` calls per run.
+
+The board is the source of truth for the outcome: `Done` is returned only once the board has
+recorded it, and a run that fails to claim a task leaves that task untouched.
 
 The pipeline composes only trait objects (`Arc<dyn KanbanBoard>`, `Arc<dyn LlmProvider>`,
 `Arc<dyn CallLogger>`, `Arc<dyn HumanEscalation>`), so each capability is swappable.

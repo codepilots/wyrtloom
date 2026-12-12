@@ -22,6 +22,9 @@ use crate::profile::TaskProfile;
 use crate::provider::{GenerationRequest, LlmProvider, Message};
 use crate::types::{ActorId, TaskId, Timestamp};
 
+/// Most LLM attempts one run may make, however often the human answers "retry".
+pub const MAX_ATTEMPTS: u32 = 3;
+
 pub struct Pipeline {
     pub kanban:     Arc<dyn KanbanBoard>,
     pub provider:   Arc<dyn LlmProvider>,
@@ -33,6 +36,7 @@ pub struct Pipeline {
 
 #[derive(Debug)]
 pub enum PipelineOutcome {
+    /// The task is recorded as Done on the board, not merely finished.
     Done    { task_id: TaskId, result: String },
     Stopped { task_id: TaskId },
     Blocked { task_id: TaskId, reason: String },
@@ -142,8 +146,10 @@ impl Pipeline {
         }
 
         if let Err(e) = self.kanban.claim(task_id, self.agent_id.clone()) {
+            // The task is not ours, so leave the board alone: blocking it here
+            // would knock over the run of whichever worker does hold it.
             eprintln!("[wyrtloom] claim failed: {}", e);
-            return self.record_blocked(task_id, format!("claim failed: {}", e));
+            return PipelineOutcome::Blocked { task_id, reason: format!("claim failed: {}", e) };
         }
         if let Err(e) = self.kanban.transition(task_id, TaskState::Running, self.agent_id.clone(), None)
         {
@@ -152,39 +158,40 @@ impl Pipeline {
         }
         eprintln!("[wyrtloom] task {} running", task_id);
 
+        // ── execute + verify, again if the human asks for a retry ─────────────
+        let mut attempt = 1;
+        loop {
+            let reason = match self.attempt(task_id, user_prompt) {
+                Ok(result) => return self.finish(task_id, "completed", result),
+                Err(reason) => reason,
+            };
+            if debug_enabled() {
+                eprintln!("[wyrtloom] agent blocked: {}", reason);
+            }
+            match self.handle_blocked(task_id, title, reason, attempt < MAX_ATTEMPTS) {
+                Some(outcome) => return outcome,
+                None => attempt += 1,
+            }
+            eprintln!("[wyrtloom] task {} retry ({}/{})", task_id, attempt, MAX_ATTEMPTS);
+        }
+    }
+
+    /// One LLM call: plan, execute, verify. Every call is logged, so retries are
+    /// accounted for. `Err` carries the reason the agent is blocked.
+    fn attempt(&self, task_id: TaskId, user_prompt: &str) -> Result<String, String> {
         // ── plan: build a profile-scoped prompt ──────────────────────────────
-        let messages = vec![
-            Message::system(&self.profile.system_prompt),
-            Message::user(user_prompt),
-        ];
         let req = GenerationRequest {
-            messages,
+            messages: vec![
+                Message::system(&self.profile.system_prompt),
+                Message::user(user_prompt),
+            ],
             max_output_tokens: self.profile.max_output_tokens,
             model: self.profile.model.clone(),
         };
 
         // ── execute: call the LLM ─────────────────────────────────────────────
-        let (is_blocked, content) = match self.provider.generate(req) {
-            Ok(resp) => {
-                let raw = resp.full_text();
-                if debug_enabled() {
-                    eprintln!("[wyrtloom] LLM raw response: {}", raw);
-                }
-                self.logger
-                    .record(self.make_call_log(task_id, resp.usage, CallOutcome::Completed))
-                    .ok();
-
-                // ── verify: parse structured JSON output (finding 008) ─────
-                match parse_llm_output(&raw) {
-                    Ok(parsed) => parsed,
-                    Err(parse_err) => {
-                        if debug_enabled() {
-                            eprintln!("[wyrtloom] could not parse LLM output: {}", parse_err);
-                        }
-                        (true, format!("unparseable LLM output: {}", parse_err))
-                    }
-                }
-            }
+        let resp = match self.provider.generate(req) {
+            Ok(resp) => resp,
             Err(e) => {
                 let reason = e.to_string();
                 eprintln!("[wyrtloom] LLM error: {}", reason);
@@ -195,36 +202,72 @@ impl Pipeline {
                         CallOutcome::Failed(reason.clone()),
                     ))
                     .ok();
-                (true, reason)
+                return Err(reason);
             }
         };
+        let raw = resp.full_text();
+        if debug_enabled() {
+            eprintln!("[wyrtloom] LLM raw response: {}", raw);
+        }
+        self.logger
+            .record(self.make_call_log(task_id, resp.usage, CallOutcome::Completed))
+            .ok();
 
-        if is_blocked {
-            if debug_enabled() {
-                eprintln!("[wyrtloom] agent blocked: {}", content);
+        // ── verify: parse structured JSON output (finding 008) ────────────────
+        match parse_llm_output(&raw) {
+            Ok((false, result)) => Ok(result),
+            Ok((true, reason)) => Err(reason),
+            Err(parse_err) => {
+                if debug_enabled() {
+                    eprintln!("[wyrtloom] could not parse LLM output: {}", parse_err);
+                }
+                Err(format!("unparseable LLM output: {}", parse_err))
             }
-            return self.handle_blocked(task_id, title, content);
         }
-
-        // ── success path ──────────────────────────────────────────────────────
-        if let Err(e) = self.kanban.transition(
-            task_id,
-            TaskState::Done,
-            self.agent_id.clone(),
-            Some("completed".into()),
-        ) {
-            eprintln!("[wyrtloom] done transition failed: {}", e);
-        }
-        eprintln!("[wyrtloom] task {} done", task_id);
-        PipelineOutcome::Done { task_id, result: content }
     }
 
-    fn handle_blocked(&self, task_id: TaskId, title: &str, reason: String) -> PipelineOutcome {
+    /// Record the task as Done. The board is the source of truth, so if it
+    /// refuses the transition the outcome is Blocked, never Done.
+    fn finish(&self, task_id: TaskId, note: &str, result: String) -> PipelineOutcome {
+        if let Err(e) =
+            self.kanban.transition(task_id, TaskState::Done, self.agent_id.clone(), Some(note.into()))
+        {
+            eprintln!("[wyrtloom] done transition failed: {}", e);
+            return self
+                .record_blocked(task_id, format!("{} but could not be recorded as done: {}", note, e));
+        }
+        eprintln!("[wyrtloom] task {} done", task_id);
+        PipelineOutcome::Done { task_id, result }
+    }
+
+    /// Ask the human how to proceed. `None` means "retry", which is offered and
+    /// honoured only while `can_retry`.
+    fn handle_blocked(
+        &self,
+        task_id: TaskId,
+        title: &str,
+        reason: String,
+        can_retry: bool,
+    ) -> Option<PipelineOutcome> {
         // Sanitize reason before displaying to human (finding 007 carried through).
         let safe_reason: String = reason
             .chars()
             .filter(|&c| !c.is_control() || c == '\n' || c == '\r' || c == '\t')
             .collect();
+
+        let mut options = vec![];
+        if can_retry {
+            options.push(ActionOption {
+                id: "retry".into(),
+                label: "Retry".into(),
+                description: Some("Try the task again".into()),
+            });
+        }
+        options.push(ActionOption {
+            id: "skip".into(),
+            label: "Skip".into(),
+            description: Some("Mark done and move on".into()),
+        });
 
         let escalation = Escalation {
             task: task_id,
@@ -232,21 +275,11 @@ impl Pipeline {
                 "Agent is blocked on task '{}'.\nReason: {}\n\nHow should we proceed?",
                 title, safe_reason
             ),
-            options: vec![
-                ActionOption {
-                    id: "retry".into(),
-                    label: "Retry".into(),
-                    description: Some("Try the task again".into()),
-                },
-                ActionOption {
-                    id: "skip".into(),
-                    label: "Skip".into(),
-                    description: Some("Mark done and move on".into()),
-                },
-            ],
+            options,
         };
 
-        match self.escalation.escalate(escalation) {
+        Some(match self.escalation.escalate(escalation) {
+            Ok(HumanResponse::Chose(ref id)) if id == "retry" && can_retry => return None,
             Ok(HumanResponse::Stop) => {
                 self.kanban
                     .block(
@@ -261,19 +294,11 @@ impl Pipeline {
                 PipelineOutcome::Stopped { task_id }
             }
             Ok(HumanResponse::Chose(ref id)) if id == "skip" => {
-                self.kanban
-                    .transition(
-                        task_id,
-                        TaskState::Done,
-                        self.agent_id.clone(),
-                        Some("skipped".into()),
-                    )
-                    .ok();
-                PipelineOutcome::Done { task_id, result: "skipped by human".into() }
+                self.finish(task_id, "skipped", "skipped by human".into())
             }
             Ok(_) => self.record_blocked(task_id, reason),
             Err(_) => self.record_blocked(task_id, "escalation failed".into()),
-        }
+        })
     }
 
     fn make_call_log(

@@ -15,7 +15,7 @@ dependencies** with a commented **git fallback**:
 wyrtloom/                      # core monorepo (this repo)
 ├── crates/core               # wyrtloom-core: the contract traits + types + security
 ├── crates/plugin-*           # in-tree reference plugins (workspace members)
-├── src/                      # the `wyrtloom` host binary (main.rs, pipeline.rs)
+├── src/                      # the `wyrtloom` host binary (main.rs)
 └── Cargo.toml                # [workspace] with [workspace.dependencies]
 
 wyrtloom-store-sqlite/         # out-of-tree: PersistenceProvider over SQLite
