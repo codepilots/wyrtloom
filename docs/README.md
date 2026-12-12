@@ -28,6 +28,7 @@ each component documents itself in its own repo (linked below).
   as the dashboard plug in, crash recovery, and the security review.
 - **[blocked-agent-replies.md](blocked-agent-replies.md)** — answering a blocked agent
   from the dashboard: design and security review.
+- **[delegation.md](delegation.md)** — design, not built: cards that create cards
 - **[development.md](development.md)** — toolchain, repo layout, per-repo build/test, and the
   test-first / code-review / security-audit conventions.
 
