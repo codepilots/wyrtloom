@@ -29,6 +29,7 @@ each component documents itself in its own repo (linked below).
 - **[blocked-agent-replies.md](blocked-agent-replies.md)** — answering a blocked agent
   from the dashboard: design and security review.
 - **[delegation.md](delegation.md)** — cards that create cards
+- **[git-and-locks.md](git-and-locks.md)** — a Git branch per card, and file locks (design, not built)
 - **[development.md](development.md)** — toolchain, repo layout, per-repo build/test, and the
   test-first / code-review / security-audit conventions.
 
