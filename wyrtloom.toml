@@ -79,6 +79,11 @@ capabilities = [{ kind = "file_write", target = "." }]
 #      "inference-api.nousresearch.com"
 #   3. swap the two `enabled` flags below
 #   4. set NOUS_API_KEY in the environment; never put the key in this file
+# Or, to use a Nous Portal login instead of a key, through Hermes' local proxy:
+#   1. run `hermes auth add nous --type oauth` once, and keep `hermes proxy start` running
+#   2. [provider]: as above, but base_url = "http://127.0.0.1:8645/v1"
+#   3. in wyrtloom-provider-nous below, set the network target to "127.0.0.1"
+#   4. swap the two `enabled` flags below, and leave NOUS_API_KEY unset
 #
 # To have tasks done by a local Hermes Agent. It is an agent with a terminal, not
 # just a model: whoever may run tasks can then run commands on this machine. Give

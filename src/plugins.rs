@@ -651,6 +651,18 @@ mod tests {
     }
 
     #[test]
+    fn nous_can_be_reached_through_a_local_proxy() {
+        let toml = switched_to_nous()
+            .replace("https://inference-api.nousresearch.com/v1", "http://127.0.0.1:8645/v1")
+            .replace("target = \"inference-api.nousresearch.com\"", "target = \"127.0.0.1\"");
+        let cfg = config(&toml);
+        let wiring = in_memory(&cfg);
+        for entry in cfg.plugins.iter().filter(|p| p.enabled) {
+            approve(entry, &wiring).unwrap();
+        }
+    }
+
+    #[test]
     fn the_nous_key_cannot_be_redirected_even_by_an_approved_host() {
         // Config, entry and policy all agree on the attacker's host. The check
         // comes before the key is read, so this holds with or without one set.

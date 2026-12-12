@@ -161,7 +161,7 @@ Useful environment variables for the demo (all optional):
 - `WYRTLOOM_LOGGER_DB` — path to a SQLite file for the call logger, with the same
   rules for `[storage] logger_db`.
 - `NOUS_API_KEY` — API key for the hosted Nous provider; required only when that provider
-  is enabled in `wyrtloom.toml`.
+  is enabled in `wyrtloom.toml`, and not when it goes through `hermes proxy`.
 - `HERMES_API_KEY` — the Hermes profile's `API_SERVER_KEY`; required only when the Hermes
   provider is enabled.
 - `WYRTLOOM_INTERACTIVE` — when set, the pipeline uses the interactive CLI human

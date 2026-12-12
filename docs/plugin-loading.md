@@ -61,7 +61,8 @@ unknown keys, and refused for every other plugin: an ignored setting would leave
 Three providers are compiled in: `plugin-provider-ollama` (local, the default),
 `wyrtloom-provider-nous` (hosted) and `wyrtloom-provider-hermes` (a local agent). Exactly one may be enabled, and `[provider] name` must match
 it. The steps to switch are in the comments of `wyrtloom.toml`. Nous needs `NOUS_API_KEY` in the
-environment, sends task prompts to a third party, and is billed per token.
+environment, sends task prompts to a third party, and is billed per token. To use a Nous Portal login
+instead of a key, point it at a local `hermes proxy`, which holds the login; Wyrtloom never sees it.
 
 Hermes is an agent with a terminal, so its entry must declare `shell` and `[security] allow_shell`
 must be true. Whoever may run tasks can then run commands as the Hermes user, and Wyrtloom does not
