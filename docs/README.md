@@ -34,6 +34,8 @@ each component documents itself in its own repo (linked below).
 - **[checks.md](checks.md)** — running and judging a project's tests, and recording the result, for Python so far, with the
   [research behind it](checks-research.md)
 - **[settings.md](settings.md)** — how plugins publish their settings, and how the dashboard shows and saves them
+- **[plugin-messages.md](plugin-messages.md)** — design, not built: plugins declare what they publish and listen for, with announcements and
+  checkpoints that wait for an answer
 - **[development.md](development.md)** — toolchain, repo layout, per-repo build/test, and the
   test-first / code-review / security-audit conventions.
 
