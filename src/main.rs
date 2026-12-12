@@ -1,9 +1,11 @@
 mod plugins;
+mod settings;
 
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use plugins::{Mode, Plugins, Wiring};
+use settings::HostSettings;
 use wyrtloom_core::frontend::{CoreHandles, ReadOnlyLog};
 use wyrtloom_config::{Config, DelegationMode, DelegationSection};
 use wyrtloom_core::kanban::Limits;
@@ -15,7 +17,6 @@ use wyrtloom_core::sandbox::{ResourceLimits, SafeModule};
 use wyrtloom_core::security::{SecurityModule, SecurityPolicy};
 use wyrtloom_core::steps::StepLimits;
 use wyrtloom_core::worker::{self, Worker};
-use wyrtloom_core::workspace::Workspace;
 
 const USAGE: &str = "usage: wyrtloom [serve | prepare PROJECT]
   (no argument)  boot, run one example task and exit
@@ -23,7 +24,7 @@ const USAGE: &str = "usage: wyrtloom [serve | prepare PROJECT]
   prepare        install what the tests of PROJECT need, so that they can be checked";
 
 /// Load and validate the config at `path`.
-fn load_config(path: &str) -> anyhow::Result<wyrtloom_config::Config> {
+pub(crate) fn load_config(path: &str) -> anyhow::Result<wyrtloom_config::Config> {
     let cfg = wyrtloom_config::load(path)
         .map_err(|e| anyhow::anyhow!("failed to load config '{path}': {e}"))?;
     wyrtloom_config::validate(&cfg)
@@ -36,7 +37,10 @@ fn main() -> anyhow::Result<()> {
     let mode = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => Mode::Demo,
         ["serve"] => Mode::Serve,
-        ["prepare", project] => return prepare(project),
+        ["prepare", project] => {
+            println!("{}", settings::prepare(&config_path(), project)?);
+            return Ok(());
+        }
         _ => anyhow::bail!(USAGE),
     };
     println!("🌿 Wyrtloom v0.1 — The Seed");
@@ -71,25 +75,6 @@ fn main() -> anyhow::Result<()> {
 
 fn config_path() -> String {
     std::env::var("WYRTLOOM_CONFIG").unwrap_or_else(|_| "wyrtloom.toml".to_string())
-}
-
-/// Fetch what a project's tests need. It may be done while the server runs.
-fn prepare(project: &str) -> anyhow::Result<()> {
-    let path = config_path();
-    let cfg = load_config(&path)?;
-    let checkers = plugins::checkers(&cfg, &Wiring::from_env(&cfg, path, Mode::Serve))?;
-    anyhow::ensure!(!checkers.is_empty(), "no [[plugin]] that provides wyrtloom.check is enabled");
-    let workspace =
-        wyrtloom_workspace_git::GitWorkspace::open(&cfg.projects).map_err(|e| anyhow::anyhow!(e))?;
-    let copy = std::env::temp_dir().join(format!("wyrtloom-prepare-{}", uuid::Uuid::new_v4()));
-    let prepared = workspace.export_merged(project, &copy).map_err(anyhow::Error::from).and_then(|()| {
-        for checker in &checkers {
-            println!("{}: {}", checker.language(), checker.prepare(project, &copy)?);
-        }
-        Ok(())
-    });
-    let _ = std::fs::remove_dir_all(&copy);
-    prepared
 }
 
 /// Writes results into projects, with a key of its own that is made on first use.
@@ -161,6 +146,7 @@ fn serve(
     let recorder = checks.as_ref().map(|_| recorder(cfg.check.report_names).map(Arc::new)).transpose()?;
     let core = CoreHandles {
         recorder,
+        settings: Some(Arc::new(HostSettings::new(cfg.clone(), wiring.config_path.clone()))),
         board: plugins.kanban.clone(),
         calls: Arc::new(ReadOnlyLog::new(plugins.logger.clone())),
         workspace: plugins.workspace.clone(),

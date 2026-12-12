@@ -31,8 +31,8 @@ So `required ⊆ declared ⊆ policy`, and any gap stops the boot.
 
 Database paths come from `[storage]` (falling back to `WYRTLOOM_KANBAN_DB` /
 `WYRTLOOM_LOGGER_DB`, then to memory) and the provider from `[provider]`, because the dashboard
-API reads the same tables. `[plugin.settings]` is accepted only by the dashboard, which rejects
-unknown keys, and refused for every other plugin: an ignored setting would leave an operator believing it had taken effect.
+API reads the same tables. `[plugin.settings]` may hold only what the plugin describes, within its limits
+([settings.md](settings.md)). Anything else is refused: an ignored setting would leave an operator believing it had taken effect.
 
 ## Security review
 
@@ -71,4 +71,5 @@ sandbox them. It needs `HERMES_API_KEY`. Read the plugin's
 
 ## Adding a plugin
 
-Add one `Builtin` to the catalog in `src/plugins.rs` and the matching `[[plugin]]` entry.
+Add one `Builtin` to the catalog in `src/plugins.rs` and the matching `[[plugin]]` entry. Describe its settings:
+[settings.md](settings.md).

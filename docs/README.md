@@ -33,6 +33,7 @@ each component documents itself in its own repo (linked below).
 - **[agent-loop.md](agent-loop.md)** — several tools in one run: how agents look around, change files and correct themselves
 - **[checks.md](checks.md)** — running and judging a project's tests, and recording the result, for Python so far, with the
   [research behind it](checks-research.md)
+- **[settings.md](settings.md)** — how plugins publish their settings, and how the dashboard shows and saves them
 - **[development.md](development.md)** — toolchain, repo layout, per-repo build/test, and the
   test-first / code-review / security-audit conventions.
 

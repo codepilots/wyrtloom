@@ -8,6 +8,7 @@
 use crate::kanban::KanbanBoard;
 use crate::logger::{CallLog, CallLogger, LogError};
 use crate::report::Recorder;
+use crate::settings::SettingsStore;
 use crate::types::TaskId;
 use crate::workspace::Workspace;
 use std::sync::Arc;
@@ -51,6 +52,8 @@ pub struct CoreHandles {
     /// Writes the result of a check into the project when a card is merged. `None` if
     /// checks are off.
     pub recorder: Option<Arc<Recorder>>,
+    /// For showing and changing settings. `None` if the host has none to offer.
+    pub settings: Option<Arc<dyn SettingsStore>>,
     /// The `wyrtloom.toml` the host was started with.
     pub config_path: String,
 }

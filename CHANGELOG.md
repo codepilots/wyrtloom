@@ -2,6 +2,17 @@
 
 ---
 
+## Settings that describe themselves (2026-12-12)
+
+- **Plugins publish their settings, and the dashboard shows them in forms.** The format is a part of JSON Schema. The core's own sections
+  use it too. Design and security review: `docs/settings.md`.
+- **Plugins can be turned on from the dashboard.** The permissions they need are shown first and need a yes. A change that Wyrtloom
+  could not start with is refused. Changes apply from the next start, and comments in `wyrtloom.toml` stay.
+- **Projects can be prepared for checks from the dashboard.**
+- `[plugin.settings]` is checked against the plugin's description at startup. New contract `settings::SettingsStore`, lent to frontends.
+
+---
+
 ## Checking agents' work (2026-12-12)
 
 - **An agent's work on a Python project is checked before a person merges it**, if `[check]` is on. The tests run in a sandbox without

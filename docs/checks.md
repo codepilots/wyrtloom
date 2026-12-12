@@ -8,14 +8,20 @@ changed*, tells the agent what is missing, and records the result in the project
 
 ## Set up
 
-Linux, with `bwrap`, `systemd-run` and `uv`. In `wyrtloom.toml`:
+Linux, with `bwrap`, `systemd-run` and `uv`. On the dashboard, as an Admin:
+
+1. **Settings:** turn on *Check agents' work*, and set the agent's steps to 20
+2. Restart Wyrtloom
+3. **Projects:** press *Prepare checks* for each Python project
+
+Or in `wyrtloom.toml`:
 
 1. `[check] enabled = true`
 2. `[security] allow_sandboxed_run = true`
 3. `enabled = true` for the plugin `wyrtloom-check-python`
 4. `[agent] max_steps = 20`, as an agent needs more steps to put right what a check finds
 
-Then for each Python project, and again when its dependencies change: `wyrtloom prepare NAME`. It installs pytest, coverage and what
+Then for each Python project: `wyrtloom prepare NAME`. Preparing is needed again when dependencies change. It installs pytest, coverage and what
 the merged project names in `requirements*.txt` and `pyproject.toml`, under `check-data/`.
 
 ## Method

@@ -18,6 +18,7 @@ pub mod provider;
 pub mod report;
 pub mod sandbox;
 pub mod security;
+pub mod settings;
 pub mod steps;
 pub mod storage;
 pub mod types;

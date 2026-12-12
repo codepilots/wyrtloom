@@ -12,6 +12,7 @@ use plugin_kanban_sqlite::SqliteKanbanBoard;
 use plugin_logger_sqlite::SqliteCallLogger;
 use plugin_provider_ollama::OllamaProvider;
 use plugin_sandbox_wasmtime::WasmtimeSandbox;
+use wyrtloom_config::sections::plugin_values;
 use wyrtloom_config::{Config, PluginEntry, Project, ProviderSection, Settings};
 use wyrtloom_check_python::PythonChecker;
 use wyrtloom_core::check::Checker;
@@ -24,6 +25,7 @@ use wyrtloom_core::plugin::{Capability, PluginClass, PluginManifest};
 use wyrtloom_core::provider::LlmProvider;
 use wyrtloom_core::sandbox::SandboxRuntime;
 use wyrtloom_core::security::{SecurityModule, SecurityPolicy};
+use wyrtloom_core::settings::{Settings as Described, Values};
 use wyrtloom_core::storage::validate_db_path;
 use wyrtloom_core::types::SemVer;
 use wyrtloom_core::workspace::Workspace;
@@ -107,7 +109,7 @@ enum Construct {
     Frontend(fn(&Settings) -> Result<Arc<dyn Frontend>>),
     Workspace(fn(&Wiring) -> Result<Arc<dyn Workspace>>),
     /// The only contract that several plugins may provide, one for each language.
-    Check(fn(&Wiring) -> Result<Arc<dyn Checker>>),
+    Check(fn(&Values) -> Result<Arc<dyn Checker>>),
     /// Verified but not constructed: nothing in this host consumes a bus yet.
     Bus,
 }
@@ -136,9 +138,14 @@ struct Builtin {
     class: PluginClass,
     /// The capabilities it needs under this wiring and its own settings.
     needs: fn(&Wiring, &Settings) -> Result<Vec<Capability>>,
-    /// Whether it reads `[plugin.settings]`. If not, having any is an error.
-    has_settings: bool,
+    /// What may be in `[plugin.settings]`. Anything else there is an error.
+    settings: fn() -> Described,
     construct: Construct,
+}
+
+/// For a plugin without settings. Its wiring is in `[storage]`, `[provider]` and `[[project]]`.
+fn described(title: &'static str, about: &'static str) -> Described {
+    Described { title, about, fields: vec![] }
 }
 
 static CATALOG: &[Builtin] = &[
@@ -146,7 +153,7 @@ static CATALOG: &[Builtin] = &[
         name: "plugin-kanban-sqlite",
         version: (0, 6, 0),
         class: PluginClass::Unsafe,
-        has_settings: false,
+        settings: || described("Board", "Keeps the cards, in a file."),
         needs: |w, _| db_needs(&w.kanban_db),
         construct: Construct::Kanban(|w| {
             Ok(Arc::new(match &w.kanban_db {
@@ -159,7 +166,7 @@ static CATALOG: &[Builtin] = &[
         name: "plugin-provider-ollama",
         version: (0, 1, 0),
         class: PluginClass::Unsafe,
-        has_settings: false,
+        settings: || described("Ollama", "Runs models on this computer."),
         needs: |w, _| provider_needs(w, "ollama"),
         construct: Construct::Provider(|w| {
             let ollama = OllamaProvider::new(w.provider.base_url.clone()).map_err(|e| anyhow!(e))?;
@@ -170,7 +177,7 @@ static CATALOG: &[Builtin] = &[
         name: "wyrtloom-provider-nous",
         version: (0, 1, 0),
         class: PluginClass::Unsafe,
-        has_settings: false,
+        settings: wyrtloom_provider_nous::settings,
         needs: |w, _| provider_needs(w, "nous"),
         // The key comes from NOUS_API_KEY, never from the config, and the crate
         // refuses to send it anywhere but the hosted endpoint or loopback.
@@ -182,7 +189,7 @@ static CATALOG: &[Builtin] = &[
         name: "wyrtloom-provider-hermes",
         version: (0, 1, 0),
         class: PluginClass::Unsafe,
-        has_settings: false,
+        settings: wyrtloom_provider_hermes::settings,
         // Hermes is an agent with a terminal: a task given to it can run commands
         // on this machine, even though they are not run by this process.
         needs: |w, _| {
@@ -199,7 +206,7 @@ static CATALOG: &[Builtin] = &[
         name: "plugin-logger-sqlite",
         version: (0, 1, 0),
         class: PluginClass::Unsafe,
-        has_settings: false,
+        settings: || described("Call log", "Keeps every call to the model, in a file."),
         needs: |w, _| db_needs(&w.logger_db),
         construct: Construct::Logger(|w| {
             Ok(Arc::new(match &w.logger_db {
@@ -212,7 +219,7 @@ static CATALOG: &[Builtin] = &[
         name: "plugin-sandbox-wasmtime",
         version: (0, 1, 0),
         class: PluginClass::Safe,
-        has_settings: false,
+        settings: || described("WebAssembly sandbox", "Runs small modules that can reach nothing."),
         needs: |_, _| Ok(vec![]),
         construct: Construct::Sandbox(|_| Ok(Arc::new(WasmtimeSandbox::new()?))),
     },
@@ -220,7 +227,7 @@ static CATALOG: &[Builtin] = &[
         name: "plugin-escalation-cli",
         version: (0, 1, 0),
         class: PluginClass::Safe,
-        has_settings: false,
+        settings: || described("Questions in the terminal", "Asks there when an agent is stuck, if Wyrtloom is started for that. Otherwise the card waits for an answer."),
         needs: |_, _| Ok(vec![]),
         construct: Construct::Escalation(|w| {
             // When serving, only the terminal one is used: see `serve` in main.rs.
@@ -235,7 +242,7 @@ static CATALOG: &[Builtin] = &[
         name: "wyrtloom-dashboard-api",
         version: (0, 2, 0),
         class: PluginClass::Unsafe,
-        has_settings: true,
+        settings: DashboardSettings::described,
         needs: |w, settings| {
             let settings = DashboardSettings::from_config(settings)?;
             // It also writes the config file, through PUT /api/config.
@@ -256,7 +263,7 @@ static CATALOG: &[Builtin] = &[
         name: "wyrtloom-workspace-git",
         version: (0, 1, 0),
         class: PluginClass::Unsafe,
-        has_settings: false,
+        settings: || described("Project files", "Keeps each card's changes on a Git branch of its own. Cards cannot work on files without it."),
         // It runs the `git` program on the repositories in [[project]], and writes
         // nowhere else.
         needs: |_, _| Ok(vec![Capability::Git]),
@@ -268,16 +275,18 @@ static CATALOG: &[Builtin] = &[
         name: "wyrtloom-check-python",
         version: (0, 1, 0),
         class: PluginClass::Unsafe,
-        has_settings: false,
+        settings: wyrtloom_check_python::settings,
         // It runs the tests of projects, which agents write, in a sandbox.
         needs: |_, _| Ok(vec![Capability::SandboxedRun, writes_beside(&format!("{CHECK_DATA}/x"))?]),
-        construct: Construct::Check(|_| Ok(Arc::new(PythonChecker::new(CHECK_DATA)))),
+        construct: Construct::Check(|settings| {
+            Ok(Arc::new(PythonChecker::with_settings(CHECK_DATA, settings).map_err(|e| anyhow!(e))?))
+        }),
     },
     Builtin {
         name: "plugin-bus-tokio",
         version: (0, 1, 0),
         class: PluginClass::Safe,
-        has_settings: false,
+        settings: || described("Message bus", "Not used by anything yet."),
         needs: |_, _| Ok(vec![]),
         construct: Construct::Bus,
     },
@@ -325,11 +334,10 @@ fn provider_needs(wiring: &Wiring, name: &str) -> Result<Vec<Capability>> {
     Ok(vec![Capability::Network(host)])
 }
 
-/// Verify the plugins `cfg` enables and, only once all of them pass, construct
-/// them. Any mismatch is an error; there is no fallback set.
-pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugins)> {
-    let mut selected: Vec<&'static Builtin> = vec![];
-    let mut frontend = None;
+/// The plugins that `cfg` enables, each with its entry, once all of them pass. Nothing
+/// is constructed.
+fn verify<'a>(cfg: &'a Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Selected<'a>)> {
+    let mut selected: Selected = vec![];
     let mut bootstrapper = Bootstrapper::new();
     for entry in cfg.plugins.iter().filter(|p| p.enabled) {
         let name = &entry.manifest.name;
@@ -337,22 +345,63 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
             approve(entry, wiring).with_context(|| format!("plugin '{name}' refused"))?;
         let contract = builtin.construct.contract();
         let many = matches!(builtin.construct, Construct::Check(_));
-        if let Some(other) = selected.iter().find(|b| !many && b.construct.contract() == contract) {
-            bail!("plugins '{}' and '{name}' both provide {contract}; enable only one", other.name);
+        if let Some(other) = selected.iter().find(|(b, _)| !many && b.construct.contract() == contract) {
+            bail!("plugins '{}' and '{name}' both provide {contract}; enable only one", other.0.name);
         }
-        if let Construct::Frontend(f) = &builtin.construct {
-            frontend = Some((builtin.name, f, &entry.settings));
-        }
-        selected.push(builtin);
+        selected.push((builtin, entry));
         bootstrapper.register_plugin(entry.manifest.clone(), || Arc::new(()));
     }
 
+    let provides = |contract| selected.iter().any(|(b, _)| b.construct.contract() == contract);
+    for contract in REQUIRED {
+        ensure!(provides(contract), "no enabled [[plugin]] provides {contract}");
+    }
+    ensure!(
+        provides("wyrtloom.workspace") || cfg.projects.is_empty(),
+        "[[project]] entries need an enabled [[plugin]] that provides wyrtloom.workspace"
+    );
+    if cfg.check.enabled {
+        for contract in ["wyrtloom.check", "wyrtloom.workspace"] {
+            ensure!(provides(contract), "[check] needs an enabled [[plugin]] that provides {contract}");
+        }
+    }
+    // Locks and branches cannot hold an agent that has a terminal of its own.
+    let runs_commands = runs_commands(&selected, wiring);
+    ensure!(
+        !runs_commands || cfg.worker.parallel == 1,
+        "[worker] parallel must be 1 with a provider that can run commands"
+    );
+
+    let sys = bootstrapper
+        .run_with(SecurityModule::with_policy(cfg.security_policy()))
+        .map_err(|e| anyhow!("{e}"))?;
+    Ok((sys, selected))
+}
+
+type Selected<'a> = Vec<(&'static Builtin, &'a PluginEntry)>;
+
+/// What a host cannot do without.
+const REQUIRED: [&str; 5] =
+    ["wyrtloom.kanban", "wyrtloom.provider", "wyrtloom.logger", "wyrtloom.sandbox", "wyrtloom.escalation"];
+
+fn runs_commands(selected: &Selected, wiring: &Wiring) -> bool {
+    selected.iter().any(|(b, _)| {
+        matches!(b.construct, Construct::Provider(_))
+            && (b.needs)(wiring, &Settings::new()).is_ok_and(|n| n.contains(&Capability::Shell))
+    })
+}
+
+/// Verify the plugins `cfg` enables and, only once all of them pass, construct
+/// them. Any mismatch is an error; there is no fallback set.
+pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugins)> {
+    let (sys, selected) = verify(cfg, wiring)?;
+    let runs_commands = runs_commands(&selected, wiring);
     /// The one selected constructor of a kind, or an error naming the contract.
     macro_rules! constructor {
         ($kind:ident, $contract:literal) => {
             selected
                 .iter()
-                .find_map(|b| match &b.construct {
+                .find_map(|(b, _)| match &b.construct {
                     Construct::$kind(f) => Some((b.name, f)),
                     _ => None,
                 })
@@ -365,34 +414,14 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
     let sandbox = constructor!(Sandbox, "wyrtloom.sandbox");
     let escalation = constructor!(Escalation, "wyrtloom.escalation");
 
-    let workspace = selected.iter().find_map(|b| match &b.construct {
+    let workspace = selected.iter().find_map(|(b, _)| match &b.construct {
         Construct::Workspace(f) => Some((b.name, f)),
         _ => None,
     });
-    ensure!(
-        workspace.is_some() || cfg.projects.is_empty(),
-        "[[project]] entries need an enabled [[plugin]] that provides wyrtloom.workspace"
-    );
-    if cfg.check.enabled {
-        ensure!(
-            selected.iter().any(|b| matches!(b.construct, Construct::Check(_))),
-            "[check] needs an enabled [[plugin]] that provides wyrtloom.check"
-        );
-        ensure!(workspace.is_some(), "[check] needs an enabled [[plugin]] that provides wyrtloom.workspace");
-    }
-    // Locks and branches cannot hold an agent that has a terminal of its own.
-    let runs_commands = selected.iter().any(|b| {
-        matches!(b.construct, Construct::Provider(_))
-            && (b.needs)(wiring, &Settings::new()).is_ok_and(|n| n.contains(&Capability::Shell))
+    let frontend = selected.iter().find_map(|(b, entry)| match &b.construct {
+        Construct::Frontend(f) => Some((b.name, f, &entry.settings)),
+        _ => None,
     });
-    ensure!(
-        !runs_commands || cfg.worker.parallel == 1,
-        "[worker] parallel must be 1 with a provider that can run commands"
-    );
-
-    let sys = bootstrapper
-        .run_with(SecurityModule::with_policy(cfg.security_policy()))
-        .map_err(|e| anyhow!("{e}"))?;
 
     fn start<T>((name, f): (&str, &fn(&Wiring) -> Result<T>), wiring: &Wiring) -> Result<T> {
         f(wiring).with_context(|| format!("plugin '{name}' failed to start"))
@@ -437,7 +466,7 @@ pub fn checkers(cfg: &Config, wiring: &Wiring) -> Result<Vec<Arc<dyn Checker>>> 
         };
         approve(entry, wiring).with_context(|| format!("plugin '{name}' refused"))?;
         security.verify(&entry.manifest).map_err(|e| anyhow!("plugin '{name}' refused: {e}"))?;
-        checkers.push(open(wiring).with_context(|| format!("plugin '{name}' failed to start"))?);
+        checkers.push(open(&plugin_values(entry)?).with_context(|| format!("plugin '{name}' failed to start"))?);
     }
     Ok(checkers)
 }
@@ -483,10 +512,12 @@ fn approve(entry: &PluginEntry, wiring: &Wiring) -> Result<&'static Builtin> {
         declared.implements == [(contract.to_string(), version.clone())],
         "implements must be exactly {contract} {version}"
     );
+    let described = (builtin.settings)();
     ensure!(
-        builtin.has_settings || entry.settings.is_empty(),
+        !described.fields.is_empty() || entry.settings.is_empty(),
         "takes no settings; use [storage] and [provider]"
     );
+    described.check(&plugin_values(entry)?).map_err(|e| anyhow!("[plugin.settings] {e}"))?;
 
     let needed = (builtin.needs)(wiring, &entry.settings)?;
     // Judge coverage with the security module itself, treating the declared
@@ -501,7 +532,7 @@ fn approve(entry: &PluginEntry, wiring: &Wiring) -> Result<&'static Builtin> {
 }
 
 /// The policy that grants exactly `capabilities`.
-fn policy_of(capabilities: &[Capability]) -> SecurityPolicy {
+pub fn policy_of(capabilities: &[Capability]) -> SecurityPolicy {
     let mut policy = SecurityPolicy::deny_all();
     for capability in capabilities {
         match capability {
@@ -514,6 +545,77 @@ fn policy_of(capabilities: &[Capability]) -> SecurityPolicy {
         }
     }
     policy
+}
+
+// ── For settings: see settings.rs ───────────────────────────────────────────
+
+/// Whether a host could start with `cfg`. Nothing is opened.
+pub fn could_boot(cfg: &Config, wiring: &Wiring) -> Result<()> {
+    verify(cfg, wiring).map(drop)
+}
+
+/// A catalog plugin, as a person choosing plugins sees it.
+pub struct Known {
+    pub contract: &'static str,
+    pub settings: Described,
+    /// An entry for it that is off and asks for nothing.
+    pub entry: PluginEntry,
+}
+
+impl Builtin {
+    fn known(&self) -> Known {
+        let (major, minor, patch) = self.version;
+        let version = SemVer::new(major, minor, patch);
+        let contract = self.construct.contract();
+        Known {
+            contract,
+            settings: (self.settings)(),
+            entry: PluginEntry {
+                manifest: PluginManifest {
+                    name: self.name.into(),
+                    version: version.clone(),
+                    class: self.class.clone(),
+                    capabilities: vec![],
+                    implements: vec![(contract.into(), version)],
+                },
+                enabled: false,
+                settings: Settings::new(),
+            },
+        }
+    }
+}
+
+impl Known {
+    pub fn is_required(&self) -> bool {
+        REQUIRED.contains(&self.contract)
+    }
+
+    /// Whether only one plugin may provide its contract.
+    pub fn is_exclusive(&self) -> bool {
+        self.contract != "wyrtloom.check"
+    }
+}
+
+pub fn catalog() -> Vec<Known> {
+    CATALOG.iter().map(Builtin::known).collect()
+}
+
+/// What the plugin of this entry would use, or why it cannot be used.
+pub fn needs(entry: &PluginEntry, wiring: &Wiring) -> Result<Vec<Capability>> {
+    let builtin = CATALOG.iter().find(|b| b.name == entry.manifest.name);
+    (builtin.context("not compiled into this host")?.needs)(wiring, &entry.settings)
+}
+
+/// Whether `policy` allows `capability`, by the security module's own rules.
+pub fn allows(policy: SecurityPolicy, capability: &Capability) -> bool {
+    let manifest = PluginManifest {
+        name: "asked".into(),
+        version: SemVer::new(0, 1, 0),
+        class: PluginClass::Unsafe,
+        capabilities: vec![capability.clone()],
+        implements: vec![],
+    };
+    SecurityModule::with_policy(policy).verify(&manifest).is_ok()
 }
 
 #[cfg(test)]

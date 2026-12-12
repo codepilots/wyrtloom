@@ -733,6 +733,7 @@ pub struct CoreHandles {
     pub calls: Arc<dyn CallHistory>,   // read-only
     pub recorder: Option<Arc<Recorder>>,
     pub workspace: Option<Arc<dyn Workspace>>,
+    pub settings: Option<Arc<dyn SettingsStore>>,
     pub config_path: String,
 }
 ```
@@ -740,7 +741,7 @@ pub struct CoreHandles {
 - `serve` blocks and is called outside any async runtime; start your own if you need one.
 - A frontend is never given the provider. It asks for work with `KanbanBoard::request_run`.
 
-Design and security review: [runtime.md](runtime.md).
+Design and security review: [runtime.md](runtime.md). Settings: [settings.md](settings.md).
 
 ---
 

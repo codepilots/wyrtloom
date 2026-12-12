@@ -41,6 +41,7 @@ thiserror    = "1"
 rusqlite     = { version = "0.31", features = ["bundled"] }
 reqwest      = { version = "0.12", features = ["json", "blocking"] }
 url          = "2"
+toml         = "0.8"
 wasmtime     = "22"
 wat          = "1"
 hmac         = "0.12"
@@ -75,6 +76,7 @@ wat.workspace       = true
 serde_json.workspace  = true
 serde.workspace       = true
 url.workspace         = true
+toml.workspace        = true
 
 [dev-dependencies]
 tempfile = "3"
