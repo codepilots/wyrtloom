@@ -2,6 +2,24 @@
 
 ---
 
+## Deny-all default security policy (2026-12-12)
+
+Closes the "`SecurityPolicy::default()` is still permissive" item on the `SECURITY.md`
+roadmap.
+
+- **`SecurityPolicy::default()` is now `deny_all()`**, and so are `SecurityModule::new()`
+  and `SecurityModule::default()`. **Behaviour change:** code that relied on them for
+  `/tmp`/`.` file access, localhost network or git now gets `CapabilityDenied`; pass an
+  explicit policy to `with_policy` / `with_key` instead.
+- `SecurityPolicy::permissive()` is unchanged, but nothing selects it implicitly.
+- Docs: corrected stale notes that the dashboard API does not wire in an audit anchor and
+  that sandbox compilation is not size- or rate-limited.
+
+No in-tree or satellite caller relied on the old default. Tests: 349 across the
+workspace, all green (2 new).
+
+---
+
 ## Per-module compile limits (2026-11-14)
 
 Closes roadmap item 3 ("per-module size and compile-rate limits in the sandbox").

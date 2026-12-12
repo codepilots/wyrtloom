@@ -649,7 +649,7 @@ stage. Not a trait — a concrete core type.
 ```rust
 pub struct SecurityModule { /* … */ }
 impl SecurityModule {
-    pub fn new() -> Self;                                      // permissive policy, no file
+    pub fn new() -> Self;                                      // deny-all policy, no file
     pub fn with_policy(policy: SecurityPolicy) -> Self;
     pub fn with_key(key: [u8; 32], policy: SecurityPolicy) -> Self;  // durable, persisted key
     pub fn with_audit_file(self, path: &str) -> Result<Self, SecurityError>;
@@ -689,6 +689,7 @@ pub struct SecurityPolicy {
     pub allow_git: bool,
 }
 impl SecurityPolicy { pub fn permissive() -> Self; pub fn deny_all() -> Self; }
+impl Default for SecurityPolicy { /* deny_all() */ }
 
 pub enum SecurityError { IntegrityFailure(String), CapabilityDenied(Capability), SafePluginViolation }
 ```

@@ -55,7 +55,7 @@ impl std::fmt::Debug for Stamp {
 // ---------------------------------------------------------------------------
 
 /// Operator-configurable capability policy.
-/// Defaults are deny-all for dangerous capabilities, localhost-only for network.
+/// `Default` is [`deny_all`](Self::deny_all): every grant must be spelled out.
 #[derive(Debug, Clone)]
 pub struct SecurityPolicy {
     /// Allowed absolute path prefixes for FileRead; empty = deny all.
@@ -72,6 +72,7 @@ pub struct SecurityPolicy {
 
 impl SecurityPolicy {
     /// Liberal development policy — suitable for local, trusted environments only.
+    /// Never a default: callers must ask for it by name.
     pub fn permissive() -> Self {
         Self {
             file_read_prefixes: vec!["/tmp".into(), ".".into()],
@@ -82,7 +83,7 @@ impl SecurityPolicy {
         }
     }
 
-    /// Deny everything — the safest default.
+    /// Deny everything. This is the `Default` policy.
     pub fn deny_all() -> Self {
         Self {
             file_read_prefixes: vec![],
@@ -96,7 +97,7 @@ impl SecurityPolicy {
 
 impl Default for SecurityPolicy {
     fn default() -> Self {
-        Self::permissive()
+        Self::deny_all()
     }
 }
 
@@ -183,7 +184,9 @@ pub struct SecurityModule {
 }
 
 impl SecurityModule {
-    /// Create with the default permissive policy and no file persistence.
+    /// Create with the default deny-all policy, an ephemeral random key and no
+    /// file persistence. Use [`with_policy`](Self::with_policy) to grant
+    /// capabilities.
     pub fn new() -> Self {
         Self::with_policy(SecurityPolicy::default())
     }
@@ -828,6 +831,48 @@ mod tests {
         let err = SecurityModule::with_policy(SecurityPolicy::deny_all())
             .verify(&m).unwrap_err();
         assert!(matches!(err, SecurityError::CapabilityDenied(_)));
+    }
+
+    /// Every way of constructing a module or policy without naming a policy must
+    /// grant nothing, including everything `permissive()` would have granted.
+    #[test]
+    fn implicit_defaults_grant_no_capabilities() {
+        let caps = [
+            Capability::FileRead("/tmp/x".into()),
+            Capability::FileRead("./x".into()),
+            Capability::FileWrite("/tmp/x".into()),
+            Capability::FileWrite("./x".into()),
+            Capability::Network("localhost".into()),
+            Capability::Network("127.0.0.1".into()),
+            Capability::Shell,
+            Capability::Git,
+        ];
+        for (name, module) in [
+            ("SecurityModule::new()", SecurityModule::new()),
+            ("SecurityModule::default()", SecurityModule::default()),
+            ("SecurityPolicy::default()", SecurityModule::with_policy(SecurityPolicy::default())),
+        ] {
+            for cap in &caps {
+                let mut m = unsafe_manifest();
+                m.capabilities = vec![cap.clone()];
+                assert!(
+                    matches!(module.verify(&m), Err(SecurityError::CapabilityDenied(_))),
+                    "{name} granted {cap:?}"
+                );
+            }
+        }
+    }
+
+    /// The development grants stay available, but only when asked for by name.
+    #[test]
+    fn permissive_policy_is_still_available_explicitly() {
+        let mut m = unsafe_manifest();
+        m.capabilities = vec![
+            Capability::FileWrite("/tmp/x".into()),
+            Capability::Network("localhost".into()),
+            Capability::Git,
+        ];
+        assert!(SecurityModule::with_policy(SecurityPolicy::permissive()).verify(&m).is_ok());
     }
 
     #[test]

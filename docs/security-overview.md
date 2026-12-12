@@ -272,20 +272,20 @@ Treat them as deployment requirements.
   dashboard API does not wire one in yet. Note also that the keyed MAC buys nothing against an in-process
   attacker (who can read `k_audit` from the same process); it matters only for a
   persisted log verified later by a separate trusted process.
-- **WASM module cache is bounded, but compilation is not rate-limited.** Compiled
-  modules are cached by content hash under a cap on module count and total source
-  WASM bytes (default 64 modules / 64 MiB, least-recently-used eviction), so a
-  stream of *distinct* modules no longer grows memory without limit. The byte cap
-  counts source bytes, so compiled code retained is larger than the figure, and
-  each distinct module still costs a compile; hosts accepting tenant-supplied
-  modules should cap module size and rate themselves.
-- **`permissive()` is the v0.1 demo default.** `SecurityPolicy::default()` is
-  permissive (grants `/tmp`+`.`, localhost network, git), and `SecurityModule::new()`
-  uses it. The bootstrap path does not: `Bootstrapper::run()` boots deny-all, and
-  grants are passed explicitly through `Bootstrapper::run_with(module)`. **Production
-  must construct the module with an explicit policy** (`deny_all()` plus specific
-  grants) and a durable key. The dashboard API already falls back to `deny_all()` on a
-  failed config load.
+- **WASM module cache and compilation are bounded.** Compiled modules are cached by
+  content hash under a cap on module count and total source WASM bytes (default 64
+  modules / 64 MiB, least-recently-used eviction). The byte cap counts source bytes,
+  so compiled code retained is larger than the figure. `CompileLimits` also refuses
+  oversized modules before compilation (default 16 MiB) and rate-limits fresh compiles
+  (default 32 per 10 s); hosts accepting tenant-supplied modules should tighten both.
+- **Capabilities are deny-all unless granted.** `SecurityPolicy::default()`,
+  `SecurityModule::new()` and `Bootstrapper::run()` all grant nothing; grants are
+  passed explicitly through `SecurityModule::with_policy` / `with_key` and
+  `Bootstrapper::run_with(module)`. `SecurityPolicy::permissive()` (`/tmp`+`.`,
+  localhost network, git) is for trusted local development and must be asked for by
+  name. **Production still needs a durable key** (`with_key`): `new()` and
+  `with_policy` use an ephemeral one. The dashboard API falls back to `deny_all()` on
+  a failed config load.
 - **Remote use needs TLS.** The API binds loopback plain HTTP and refuses a
   non-loopback bind unless `--insecure-allow-remote-http` is passed. Terminate TLS
   in a reverse proxy in front and keep the bind on loopback. TOFU first-contact

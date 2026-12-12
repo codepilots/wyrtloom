@@ -40,9 +40,6 @@ persists state through storage plugins. The security boundaries we defend:
 - DB file paths are operator-supplied and trusted (see `validate_db_path`).
 - Binary-level attestation / measured boot is **not** implemented (Phase 3 —
   `security.rs` line 5, 234-235).
-- `SecurityPolicy::default()` (and so `SecurityModule::new()`) is still
-  **permissive**; the bootstrap path no longer uses it, but code constructing a
-  module directly must pass an explicit policy (see Gotchas).
 
 ---
 
@@ -95,9 +92,11 @@ persists state through storage plugins. The security boundaries we defend:
 
 ### 2. SecurityPolicy & capability model (`security.rs`, `plugin.rs`)
 
-- **Deny-by-default vs permissive**: `deny_all()` (lines 70-78) grants nothing;
-  `permissive()` (lines 59-67) allows `/tmp`+`.`, localhost network, and git —
-  for trusted local dev only.
+- **Deny-by-default**: `deny_all()` grants nothing and is what
+  `SecurityPolicy::default()` and `SecurityModule::new()` use; `permissive()` allows
+  `/tmp`+`.`, localhost network, and git — for trusted local dev only, and only when
+  named explicitly (tests `implicit_defaults_grant_no_capabilities`,
+  `permissive_policy_is_still_available_explicitly`).
 - **`check_file_path` matches on component boundaries** (lines 388-400, finding
   026): a `..` anywhere is rejected, and a prefix must match exactly or up to a
   `/` separator, so `/etc` does **not** grant `/etc-evil/secret`
@@ -246,15 +245,10 @@ persists state through storage plugins. The security boundaries we defend:
 
 ## Gotchas / watch-outs
 
-- **`SecurityPolicy::default()` is permissive, not deny-all** (`security.rs`
-  lines 81-85). `SecurityModule::new()` / `with_policy(default())` therefore grant
-  `/tmp`+`.` file access, localhost network, and git. This exists so the v0.1
-  demo runs out of the box. **Production must construct the module with an
-  explicit policy** (`with_policy(deny_all())` plus the specific grants needed,
-  ideally via `with_key` for a durable key). `Bootstrapper::run()` no longer
-  relies on this default — it boots deny-all — but `SecurityModule::new()` and
-  `SecurityPolicy::default()` themselves are unchanged, so any code that calls
-  them directly still gets the permissive policy.
+- **`SecurityPolicy::permissive()` is a development policy.** It grants `/tmp`+`.`
+  file access, localhost network, and git. Nothing selects it implicitly; do not use
+  it in production. Build on `deny_all()` plus the specific grants needed, ideally
+  via `with_key` for a durable key.
 - **`Bootstrapper::run()` uses an ephemeral key and keeps the audit log in
   memory.** It is safe by policy, not durable: stamps and the audit chain do not
   survive a restart. A real deployment should call `run_with` with a module built
@@ -291,10 +285,9 @@ persists state through storage plugins. The security boundaries we defend:
 - **The module-cache byte limit counts source WASM, not compiled code.**
   `max_wasm_bytes` is a proxy: compiled machine code is typically several times
   larger than its source, so real retained memory exceeds the configured figure.
-  The cache bounds what is *retained*; it does not limit the size of a single
-  module submitted for compilation, and a stream of distinct modules still costs
-  one Cranelift compile each. Callers accepting tenant-supplied modules should
-  cap module size and rate before calling `execute`.
+  The cache bounds what is *retained*; `CompileLimits` separately bounds the size of
+  a single module and the rate of fresh compiles. Callers accepting tenant-supplied
+  modules should tighten those defaults (16 MiB, 32 per 10 s) via `with_limits`.
 - **`record_decision` / audit detail must never carry secrets.** `sanitize_detail`
   de-fangs control/bidi characters but does not redact — never pass key/token
   material as audit detail (`security.rs` lines 311-313).
@@ -310,8 +303,8 @@ persists state through storage plugins. The security boundaries we defend:
 - **A remote / append-only anchor store.** External high-water-mark anchoring is
   implemented (`with_audit_anchor`), with one store adapter over the persistence
   contract (`PersistenceAuditAnchor`). A store that enforces monotonicity off-host
-  — closing the anchor-replay limit above — is not yet built, and the dashboard
-  API does not yet wire an anchor in.
+  — closing the anchor-replay limit above — is not yet built. The dashboard API
+  wires in the persistence adapter, so it shares that replay limit.
 - **Binary measurement / platform attestation** in `self_check` — reserved for
   Phase 3 (`security.rs` lines 4-5, 234-235). v0.1 validates only key entropy and
   data-structure accessibility.
@@ -319,10 +312,9 @@ persists state through storage plugins. The security boundaries we defend:
   `CompileLimits` refuses a module over `max_module_bytes` before compilation
   (`ModuleTooLarge`) and rate-limits fresh compiles per window
   (`CompileRateExceeded`); see the "Compilation gated up-front" control above.
-- **`SecurityPolicy::default()` is still permissive.** The bootstrap path is
-  hardened (`run()` is deny-all, `run_with` takes an explicit module), but the
-  type's `Default` and `SecurityModule::new()` remain permissive for existing
-  callers and tests. Flipping them to deny-all is a separate, wider change.
+- **Deny-all `SecurityPolicy::default()`** — DONE (Dec 2026): the type's `Default`
+  and `SecurityModule::new()` now grant nothing; see "SecurityPolicy & capability
+  model" above.
 
 ---
 

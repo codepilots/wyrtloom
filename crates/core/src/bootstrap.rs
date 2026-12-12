@@ -164,8 +164,8 @@ mod tests {
         }
     }
 
-    // The default path must grant nothing: every capability the old permissive
-    // default allowed (cwd / /tmp files, localhost network, git) is refused.
+    // The default path must grant nothing: every capability `permissive()`
+    // allows (cwd / /tmp files, localhost network, git) is refused.
     #[test]
     fn default_run_denies_every_capability() {
         for cap in [
