@@ -1,0 +1,73 @@
+# The runtime and its frontends
+
+`wyrtloom serve` is the one process that runs tasks. It owns the board, the call log and the LLM
+provider. A frontend, such as the dashboard, is a plugin the host loads: it shows the core's state
+and records what people ask for. It never runs an agent and never opens the core's storage.
+
+```
+ browser ── HTTP ──▶ dashboard plugin ──┐ request_run / get / list
+                                        ▼
+                                  KanbanBoard  (owned by the host)
+                                        ▲
+              worker ── next_run ───────┘──▶ Pipeline ──▶ LLM provider
+```
+
+`wyrtloom` with no arguments still runs the one-shot demo and starts no frontend.
+
+## Running a task
+
+1. A frontend calls `KanbanBoard::request_run(task, actor, prompt)`. In one transaction the board
+   moves the task to `Ready` (from `Backlog`, `Todo`, `Ready` or `Blocked`), stores the prompt and
+   marks the request. Unfinished dependencies or any other state refuse it.
+2. The worker polls `next_run()`, which returns the oldest requested task that is `Ready` and
+   unclaimed. It does not consume the request.
+3. `Pipeline::execute` claims the task and runs it. Leaving `Ready` is what clears the request, so
+   a crash before that point loses nothing, and a person moving the task away cancels it.
+4. `KanbanBoard::complete` stores the result and moves the task to `Done` together.
+
+Only tasks with a request are run. A task that merely sits in `Ready` is left alone, so starting the
+runtime on an existing board never spends money by itself.
+
+A blocked task stays `Blocked` with the agent's reason. Requesting it again, with a new prompt if
+wanted, runs it again.
+
+## After a crash
+
+A task the worker left `Running` is moved to `Blocked` at the next start, with the reason
+"interrupted". It is not re-run automatically: a task that brings the worker down would do so again
+each time, and a half-finished call may already have been billed. The worker only touches tasks it
+started itself, told by its agent id in the history.
+
+That is safe only with one worker per board, so `serve` holds an exclusive lock on
+`<kanban_db>.worker.lock` and refuses to start if another process has it. The operating system
+releases it when the process ends, however it ends.
+
+## The frontend contract
+
+`wyrtloom.frontend` 0.1.0 (`core/src/frontend.rs`): `Frontend::serve(CoreHandles)` runs until it
+fails. The handles are the board, a read-only view of the call log, and the config path. Frontends are
+optional, and the runtime works without one. If the frontend or the worker stops, the process
+exits with an error rather than carrying on half alive.
+
+## Security review
+
+| Threat | Handling |
+|---|---|
+| The web layer can spend money or leak prompts by calling the LLM | It is handed no provider; it can only request a run, as an Operator |
+| A frontend forges call-log entries | It gets `CallHistory`, which can only read |
+| Starting the runtime runs old `Ready` tasks | Only explicit requests run |
+| A crashing task loops and burns money | Interrupted tasks are blocked, not retried |
+| Two workers run one task, or one "recovers" the other's | The claim is atomic; a file lock allows one worker per board |
+| The dashboard is exposed by a config edit | Its bind address is a `network` capability, so `[security]` must allow it as well, and the plain-HTTP guard still applies |
+| A one-time audit enrolment flag is left on in the config | It is not a setting; it is an action of the provisioning command |
+
+### Limits
+
+- The dashboard shares a process with the runtime, so a memory-safety bug in it could reach the
+  provider's key. Nothing in its code is given the key.
+- Anyone with the Viewer role can read prompts and results, as they can already read titles.
+- Dashboard admins can still edit `wyrtloom.toml` through `PUT /api/config`.
+- The dashboard keeps its own users, sessions and audit chain. The host's boot decisions are
+  not in that chain.
+- One task runs at a time.
+- A blocked agent cannot yet ask a person mid-run from the dashboard.

@@ -266,7 +266,7 @@ impl Pipeline {
     /// refuses the transition the outcome is Blocked, never Done.
     fn finish(&self, task_id: TaskId, note: &str, result: String) -> PipelineOutcome {
         if let Err(e) =
-            self.kanban.transition(task_id, TaskState::Done, self.agent_id.clone(), Some(note.into()))
+            self.kanban.complete(task_id, self.agent_id.clone(), note.into(), result.clone())
         {
             eprintln!("[wyrtloom] done transition failed: {}", e);
             return self

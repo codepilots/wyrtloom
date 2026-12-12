@@ -1,14 +1,22 @@
 mod plugins;
 
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+
+use plugins::{Mode, Plugins, Wiring};
+use wyrtloom_core::frontend::{CoreHandles, ReadOnlyLog};
 use wyrtloom_core::pipeline::{Pipeline, PipelineOutcome};
 use wyrtloom_core::profile::TaskProfile;
 use wyrtloom_core::sandbox::{ResourceLimits, SafeModule};
+use wyrtloom_core::worker::Worker;
 
-/// Load and validate `wyrtloom.toml` (or the file `WYRTLOOM_CONFIG` names).
-fn load_config() -> anyhow::Result<wyrtloom_config::Config> {
-    let path = std::env::var("WYRTLOOM_CONFIG")
-        .unwrap_or_else(|_| "wyrtloom.toml".to_string());
-    let cfg = wyrtloom_config::load(&path)
+const USAGE: &str = "usage: wyrtloom [serve]
+  (no argument)  boot, run one example task and exit
+  serve          run requested tasks, and the dashboard if enabled, until stopped";
+
+/// Load and validate the config at `path`.
+fn load_config(path: &str) -> anyhow::Result<wyrtloom_config::Config> {
+    let cfg = wyrtloom_config::load(path)
         .map_err(|e| anyhow::anyhow!("failed to load config '{path}': {e}"))?;
     wyrtloom_config::validate(&cfg)
         .map_err(|e| anyhow::anyhow!("config '{path}' invalid: {e}"))?;
@@ -16,15 +24,23 @@ fn load_config() -> anyhow::Result<wyrtloom_config::Config> {
 }
 
 fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mode = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => Mode::Demo,
+        ["serve"] => Mode::Serve,
+        _ => anyhow::bail!(USAGE),
+    };
     println!("🌿 Wyrtloom v0.1 — The Seed");
     println!("================================\n");
 
     // Load the single source of truth: provider, security policy, plugins.
-    let cfg = load_config()?;
+    let config_path =
+        std::env::var("WYRTLOOM_CONFIG").unwrap_or_else(|_| "wyrtloom.toml".to_string());
+    let cfg = load_config(&config_path)?;
     println!("[boot] config: provider={} model={}", cfg.provider.name, cfg.provider.model);
 
     // ── Bootstrap: verify the enabled plugins, then construct them ───────────
-    let wiring = plugins::Wiring::from_env(&cfg);
+    let wiring = Wiring::from_env(&cfg, config_path, mode);
     for (what, path) in [("kanban", &wiring.kanban_db), ("logger", &wiring.logger_db)] {
         println!("[boot] {what} DB: {}", path.as_deref().unwrap_or("in memory"));
     }
@@ -33,6 +49,74 @@ fn main() -> anyhow::Result<()> {
     println!("[boot] {} security decisions recorded", sys.security.audit_log_snapshot().len());
     println!("[boot] All plugins instantiated ✓");
 
+    let mut profile = TaskProfile::default_v01();
+    // The model is a single source of truth in wyrtloom.toml [provider], not
+    // baked into the profile's default.
+    profile.model = cfg.provider.model.clone();
+    profile.provider = cfg.provider.name.clone();
+
+    match mode {
+        Mode::Demo => demo(plugins, profile),
+        Mode::Serve => serve(plugins, profile, wiring.config_path),
+    }
+}
+
+/// Run requested tasks, and the frontend if there is one, until either stops.
+/// Neither should, so returning at all is an error.
+fn serve(plugins: Plugins, profile: TaskProfile, config_path: String) -> anyhow::Result<()> {
+    // Keep the single-worker lock until the process ends.
+    let _lock = plugins.lock;
+    let core = CoreHandles {
+        board: plugins.kanban.clone(),
+        calls: Arc::new(ReadOnlyLog::new(plugins.logger.clone())),
+        config_path,
+    };
+    let worker = Worker {
+        pipeline: Pipeline {
+            kanban: plugins.kanban,
+            provider: plugins.provider,
+            logger: plugins.logger,
+            escalation: plugins.escalation,
+            profile,
+            // Distinct from the demo's id, so recovery never touches its tasks.
+            agent_id: "agent:wyrtloom-worker".into(),
+        },
+        poll: Duration::from_millis(500),
+    };
+    let interrupted = worker.recover().map_err(|e| anyhow::anyhow!("recovering tasks: {e}"))?;
+    if interrupted > 0 {
+        println!("[worker] {interrupted} interrupted task(s) marked blocked");
+    }
+
+    let (tx, rx) = mpsc::channel();
+    supervise("worker", tx.clone(), move || worker.run().to_string());
+    println!("[worker] waiting for requested tasks");
+    match plugins.frontend {
+        Some(frontend) => supervise("frontend", tx, move || match frontend.serve(core) {
+            Ok(()) => "it returned".into(),
+            Err(e) => e.to_string(),
+        }),
+        None => println!("[boot] no frontend enabled"),
+    }
+    anyhow::bail!(rx.recv()?)
+}
+
+/// Run `job` on its own thread and report why it ended, even if it panicked.
+fn supervise(
+    name: &'static str,
+    ended: mpsc::Sender<String>,
+    job: impl FnOnce() -> String + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        let why = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+            .unwrap_or_else(|_| "panicked".into());
+        // The receiver is gone only if the process is already exiting.
+        let _ = ended.send(format!("{name} stopped: {why}"));
+    });
+}
+
+/// Boot checks plus one example task.
+fn demo(plugins: Plugins, profile: TaskProfile) -> anyhow::Result<()> {
     // ── Demo: sandbox isolation test ──────────────────────────────────────────
     println!("\n--- Sandbox isolation demo ---");
     let wat_ok = r#"
@@ -63,12 +147,6 @@ fn main() -> anyhow::Result<()> {
 
     // ── Demo: task pipeline ────────────────────────────────────────────────────
     println!("\n--- Task pipeline demo ---");
-
-    let mut profile = TaskProfile::default_v01();
-    // The model is a single source of truth in wyrtloom.toml [provider], not
-    // baked into the profile's default.
-    profile.model = cfg.provider.model.clone();
-    profile.provider = cfg.provider.name.clone();
 
     let pipeline = Pipeline {
         kanban:     plugins.kanban,

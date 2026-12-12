@@ -8,7 +8,7 @@
 ///         instead of silently substituting defaults.
 ///   022 – Raw rusqlite error strings are mapped to opaque categories before
 ///         being wrapped in KanbanError::Storage.
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 use wyrtloom_core::kanban::{
@@ -68,7 +68,39 @@ impl SqliteKanbanBoard {
                 at         TEXT NOT NULL,
                 reason     TEXT
             );",
-        )
+        )?;
+        // Columns added after the first release, for boards created before them.
+        for column in ["prompt", "result", "run_requested_at"] {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name = ?1)",
+                params![column],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                conn.execute(&format!("ALTER TABLE tasks ADD COLUMN {column} TEXT"), [])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Run `f` in one BEGIN IMMEDIATE transaction, so that no other writer can
+    /// interleave between its reads and writes (finding 005).
+    fn in_transaction<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, KanbanError>,
+    ) -> Result<T, KanbanError> {
+        let conn = self.lock()?;
+        conn.execute("BEGIN IMMEDIATE", [])
+            .map_err(|e| KanbanError::Storage(format!("begin tx (code {})", sqlite_code(&e))))?;
+        let result = f(&conn).and_then(|value| {
+            conn.execute("COMMIT", [])
+                .map_err(|e| KanbanError::Storage(format!("commit (code {})", sqlite_code(&e))))?;
+            Ok(value)
+        });
+        if result.is_err() {
+            let _ = conn.execute("ROLLBACK", []);
+        }
+        result
     }
 
     /// Acquire the connection lock, mapping a poisoned mutex to a Storage error
@@ -124,19 +156,7 @@ impl KanbanBoard for SqliteKanbanBoard {
         actor: ActorId,
         reason: Option<String>,
     ) -> Result<(), KanbanError> {
-        // TOCTOU fix (finding 005): wrap read-validate-write in a single
-        // BEGIN IMMEDIATE transaction so no other writer can interleave.
-        let conn = self.lock()?;
-        conn.execute("BEGIN IMMEDIATE", [])
-            .map_err(|e| KanbanError::Storage(format!("begin tx (code {})", sqlite_code(&e))))?;
-
-        let result = transition_inner(&conn, id, to, actor, reason);
-
-        match &result {
-            Ok(_)  => { let _ = conn.execute("COMMIT", []); }
-            Err(_) => { let _ = conn.execute("ROLLBACK", []); }
-        }
-        result
+        self.in_transaction(|conn| transition_inner(conn, id, to, actor, reason))
     }
 
     fn claim(&self, id: TaskId, worker: ActorId) -> Result<(), KanbanError> {
@@ -210,18 +230,74 @@ impl KanbanBoard for SqliteKanbanBoard {
         actor: ActorId,
         reason: BlockReason,
     ) -> Result<(), KanbanError> {
-        // TOCTOU fix (finding 005): transactional read-validate-write.
+        self.in_transaction(|conn| block_inner(conn, id, actor, reason))
+    }
+
+    fn request_run(
+        &self,
+        id: TaskId,
+        actor: ActorId,
+        prompt: Option<String>,
+    ) -> Result<(), KanbanError> {
+        self.in_transaction(|conn| {
+            let path: &[TaskState] = match get_inner(conn, id)?.state {
+                TaskState::Backlog | TaskState::Blocked => &[TaskState::Todo, TaskState::Ready],
+                TaskState::Todo => &[TaskState::Ready],
+                TaskState::Ready => &[],
+                from => return Err(KanbanError::IllegalTransition { from, to: TaskState::Ready }),
+            };
+            for state in path {
+                let reason = Some("run requested".to_string());
+                transition_inner(conn, id, state.clone(), actor.clone(), reason)?;
+            }
+            // A repeated request keeps its place in the queue.
+            conn.execute(
+                "UPDATE tasks SET prompt = ?1, result = NULL,
+                        run_requested_at = COALESCE(run_requested_at, ?2)
+                 WHERE id = ?3",
+                params![prompt, Timestamp::now().0.to_rfc3339(), id.to_string()],
+            )
+            .map_err(|e| KanbanError::Storage(format!("run request (code {})", sqlite_code(&e))))?;
+            Ok(())
+        })
+    }
+
+    fn next_run(&self) -> Result<Option<Task>, KanbanError> {
         let conn = self.lock()?;
-        conn.execute("BEGIN IMMEDIATE", [])
-            .map_err(|e| KanbanError::Storage(format!("begin tx (code {})", sqlite_code(&e))))?;
+        let id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM tasks
+                 WHERE run_requested_at IS NOT NULL AND state = 'Ready' AND actor IS NULL
+                 ORDER BY run_requested_at, rowid LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| KanbanError::Storage(format!("next run (code {})", sqlite_code(&e))))?;
+        id.map(|s| {
+            let id = Uuid::parse_str(&s)
+                .map_err(|_| KanbanError::Storage("integrity error: malformed task id".into()))?;
+            get_inner(&conn, id)
+        })
+        .transpose()
+    }
 
-        let result = block_inner(&conn, id, actor, reason);
-
-        match &result {
-            Ok(_)  => { let _ = conn.execute("COMMIT", []); }
-            Err(_) => { let _ = conn.execute("ROLLBACK", []); }
-        }
-        result
+    fn complete(
+        &self,
+        id: TaskId,
+        actor: ActorId,
+        note: String,
+        result: String,
+    ) -> Result<(), KanbanError> {
+        self.in_transaction(|conn| {
+            transition_inner(conn, id, TaskState::Done, actor, Some(note))?;
+            conn.execute(
+                "UPDATE tasks SET result = ?1 WHERE id = ?2",
+                params![result, id.to_string()],
+            )
+            .map_err(|e| KanbanError::Storage(format!("result (code {})", sqlite_code(&e))))?;
+            Ok(())
+        })
     }
 }
 
@@ -249,7 +325,9 @@ fn transition_inner(
     }
 
     conn.execute(
-        "UPDATE tasks SET state = ?1, actor = NULL WHERE id = ?2",
+        // Any move ends a pending run request and whatever the task was blocked on.
+        "UPDATE tasks SET state = ?1, actor = NULL, block_reason = NULL, run_requested_at = NULL
+         WHERE id = ?2",
         params![format!("{:?}", to), id.to_string()],
     )
     .map_err(|e| KanbanError::Storage(format!("update failed (code {})", sqlite_code(&e))))?;
@@ -306,14 +384,25 @@ fn block_inner(
 }
 
 fn get_inner(conn: &Connection, id: TaskId) -> Result<Task, KanbanError> {
-    let (title, state_str, actor, depends_json, block_json, created_at_str): (
-        String, String, Option<String>, String, Option<String>, String,
+    #[allow(clippy::type_complexity)]
+    let (
+        title, state_str, actor, depends_json, block_json, created_at_str, prompt, result,
+        run_requested,
+    ): (
+        String, String, Option<String>, String, Option<String>, String, Option<String>,
+        Option<String>, bool,
     ) = conn
         .query_row(
-            "SELECT title, state, actor, depends_on, block_reason, created_at
+            "SELECT title, state, actor, depends_on, block_reason, created_at, prompt, result,
+                    run_requested_at IS NOT NULL
              FROM tasks WHERE id = ?1",
             params![id.to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            |row| {
+                Ok((
+                    row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?,
+                    row.get(6)?, row.get(7)?, row.get(8)?,
+                ))
+            },
         )
         .map_err(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => KanbanError::NotFound(id),
@@ -376,7 +465,10 @@ fn get_inner(conn: &Connection, id: TaskId) -> Result<Task, KanbanError> {
         .map(|dt| Timestamp(dt.with_timezone(&chrono::Utc)))
         .map_err(|_| KanbanError::Storage(format!("integrity error: malformed created_at '{}'", created_at_str)))?;
 
-    Ok(Task { id, title, state, actor, depends_on, block_reason, history, created_at })
+    Ok(Task {
+        id, title, state, actor, depends_on, block_reason, history, created_at, prompt, result,
+        run_requested,
+    })
 }
 
 fn sqlite_code(e: &rusqlite::Error) -> i32 {
@@ -560,5 +652,127 @@ mod tests {
         assert!(matches!(err, KanbanError::IllegalTransition { .. }));
         // After the illegal transition is rolled back, state is still Ready.
         assert_eq!(b.get(id).unwrap().state, TaskState::Ready);
+    }
+
+    // ── Run requests and results (contract 0.3.0) ─────────────────────────────
+
+    fn run_to(b: &SqliteKanbanBoard, id: TaskId, states: &[TaskState]) {
+        for s in states {
+            b.transition(id, s.clone(), "a".into(), None).unwrap();
+        }
+    }
+
+    #[test]
+    fn request_run_queues_from_every_startable_state() {
+        use TaskState::*;
+        for path in [vec![], vec![Todo], vec![Todo, Ready], vec![Todo, Ready, Running, Blocked]] {
+            let b = board();
+            let id = b.create(new_task("t")).unwrap();
+            run_to(&b, id, &path);
+            b.request_run(id, "human:x".into(), Some("do it".into())).unwrap();
+            let t = b.next_run().unwrap().expect("queued");
+            assert_eq!((t.id, t.state, t.run_requested), (id, Ready, true), "{path:?}");
+            assert_eq!(t.prompt.as_deref(), Some("do it"));
+        }
+    }
+
+    #[test]
+    fn request_run_is_refused_for_running_and_finished_tasks() {
+        use TaskState::*;
+        for path in [vec![Todo, Ready, Running], vec![Todo, Ready, Running, Done]] {
+            let b = board();
+            let id = b.create(new_task("t")).unwrap();
+            run_to(&b, id, &path);
+            assert!(matches!(
+                b.request_run(id, "x".into(), None),
+                Err(KanbanError::IllegalTransition { .. })
+            ));
+            assert!(b.next_run().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn request_run_with_unfinished_dependencies_changes_nothing() {
+        let b = board();
+        let dep = b.create(new_task("dep")).unwrap();
+        let id = b
+            .create(NewTask { title: "t".into(), actor: "a".into(), depends_on: vec![dep] })
+            .unwrap();
+        assert!(matches!(
+            b.request_run(id, "x".into(), Some("p".into())),
+            Err(KanbanError::DependenciesNotDone)
+        ));
+        let t = b.get(id).unwrap();
+        assert_eq!((t.state, t.prompt, t.history.len()), (TaskState::Backlog, None, 0));
+    }
+
+    #[test]
+    fn only_requested_unclaimed_tasks_are_next_and_oldest_first() {
+        let b = board();
+        let merely_ready = b.create(new_task("ready")).unwrap();
+        run_to(&b, merely_ready, &[TaskState::Todo, TaskState::Ready]);
+        assert!(b.next_run().unwrap().is_none(), "Ready alone is not a request");
+
+        let first = b.create(new_task("first")).unwrap();
+        let second = b.create(new_task("second")).unwrap();
+        b.request_run(first, "x".into(), None).unwrap();
+        b.request_run(second, "x".into(), None).unwrap();
+        b.request_run(first, "x".into(), Some("again".into())).unwrap();
+        assert_eq!(b.next_run().unwrap().unwrap().id, first, "asking again keeps the place");
+        b.claim(first, "someone".into()).unwrap();
+        assert_eq!(b.next_run().unwrap().unwrap().id, second);
+    }
+
+    #[test]
+    fn leaving_ready_ends_the_request() {
+        let b = board();
+        let id = b.create(new_task("t")).unwrap();
+        b.request_run(id, "x".into(), None).unwrap();
+        run_to(&b, id, &[TaskState::Backlog, TaskState::Todo, TaskState::Ready]);
+        assert!(b.next_run().unwrap().is_none());
+    }
+
+    #[test]
+    fn complete_stores_the_result_and_a_new_request_clears_the_old_outcome() {
+        let b = board();
+        let id = b.create(new_task("t")).unwrap();
+        assert!(b.complete(id, "a".into(), "completed".into(), "4".into()).is_err());
+        assert!(b.get(id).unwrap().result.is_none(), "a refused completion keeps no result");
+
+        run_to(&b, id, &[TaskState::Todo, TaskState::Ready, TaskState::Running]);
+        let reason = BlockReason { reason: "stuck".into(), blocked_by: BlockedBy::Human("h".into()) };
+        b.block(id, "a".into(), reason).unwrap();
+        b.request_run(id, "x".into(), None).unwrap();
+        assert!(b.get(id).unwrap().block_reason.is_none());
+        run_to(&b, id, &[TaskState::Running]);
+        b.complete(id, "a".into(), "completed".into(), "4".into()).unwrap();
+        let t = b.get(id).unwrap();
+        assert_eq!((t.state, t.result.as_deref()), (TaskState::Done, Some("4")));
+    }
+
+    #[test]
+    fn a_board_from_an_older_release_is_upgraded_in_place() {
+        let path = std::env::temp_dir().join(format!("wyrtloom-old-{}.db", Uuid::new_v4()));
+        let id = Uuid::new_v4();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE tasks (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, state TEXT NOT NULL, actor TEXT,
+                    depends_on TEXT NOT NULL DEFAULT '[]', block_reason TEXT,
+                    created_at TEXT NOT NULL);
+                 INSERT INTO tasks (id, title, state, created_at)
+                 VALUES ('{id}', 'old', 'Todo', '2026-11-15T17:17:00+00:00');"
+            ))
+            .unwrap();
+        for _ in 0..2 {
+            let b = SqliteKanbanBoard::open(path.to_str().unwrap()).unwrap();
+            let t = b.get(id).unwrap();
+            assert_eq!((t.title.as_str(), t.prompt, t.run_requested), ("old", None, false));
+        }
+        let b = SqliteKanbanBoard::open(path.to_str().unwrap()).unwrap();
+        b.request_run(id, "x".into(), None).unwrap();
+        assert_eq!(b.next_run().unwrap().unwrap().id, id);
+        std::fs::remove_file(&path).unwrap();
     }
 }

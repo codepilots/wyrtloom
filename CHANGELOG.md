@@ -2,6 +2,22 @@
 
 ---
 
+## `wyrtloom serve` and the dashboard as a plugin (2026-12-12)
+
+- **`wyrtloom serve` is a long-running runtime** that runs the tasks people request. Design and
+  security review: `docs/runtime.md`. With no argument, `wyrtloom` still runs the demo.
+- **The dashboard is a plugin** behind a new contract, `wyrtloom.frontend` 0.1.0. The host lends it
+  the board and a read-only call log; it no longer opens them or calls the LLM itself.
+- **Board contract 0.3.0**: run requests, and the prompt and result stored on the task.
+  `plugin-kanban-sqlite` migrates existing databases in place.
+- **Crash recovery**: a task interrupted by a crash becomes `Blocked` at the next start and is not
+  re-run by itself. A lock file allows one runtime per board.
+
+**Behaviour change:** a custom config must say version `0.3.0` for `plugin-kanban-sqlite`.
+**Building now needs `../wyrtloom-dashboard-api`** and the repos it depends on beside this one.
+
+---
+
 ## Nous as a selectable provider (2026-12-12)
 
 - **`wyrtloom-provider-nous` is in the plugin catalog**, so `wyrtloom.toml` can choose between

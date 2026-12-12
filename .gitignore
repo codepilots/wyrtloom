@@ -1,2 +1,5 @@
 target/
 .claude/
+kanban.db
+logger.db
+*.worker.lock

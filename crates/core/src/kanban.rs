@@ -50,6 +50,15 @@ pub struct Task {
     pub block_reason: Option<BlockReason>,
     pub history: Vec<StateChange>,
     pub created_at: Timestamp,
+    /// What the agent was last asked, if a run was requested with a prompt.
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// The agent's answer, once a run has completed.
+    #[serde(default)]
+    pub result: Option<String>,
+    /// Whether a requested run is waiting for the worker.
+    #[serde(default)]
+    pub run_requested: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -135,6 +144,44 @@ pub trait KanbanBoard: Send + Sync {
         Err(KanbanError::Storage(
             "enumeration not supported by this board".into(),
         ))
+    }
+
+    /// Ask for a task to be run (added in contract v0.3.0).
+    ///
+    /// Atomically moves a `Backlog`, `Todo`, `Ready` or `Blocked` task to `Ready`
+    /// by legal transitions, replaces its prompt, drops any earlier result and
+    /// marks it for [`next_run`](Self::next_run). Any other state, or unfinished
+    /// dependencies, refuse the request and change nothing. The request lapses
+    /// when the task leaves `Ready`.
+    fn request_run(
+        &self,
+        id: TaskId,
+        actor: ActorId,
+        prompt: Option<String>,
+    ) -> Result<(), KanbanError> {
+        let _ = (id, actor, prompt);
+        Err(KanbanError::Storage("run requests not supported by this board".into()))
+    }
+
+    /// The oldest requested task that is `Ready` and unclaimed (v0.3.0). This does
+    /// not consume the request; claiming and starting the task does.
+    fn next_run(&self) -> Result<Option<Task>, KanbanError> {
+        Err(KanbanError::Storage("run requests not supported by this board".into()))
+    }
+
+    /// Move a task to `Done` and keep the agent's answer, atomically (v0.3.0).
+    ///
+    /// The default only makes the transition, so boards that cannot store a result
+    /// still work.
+    fn complete(
+        &self,
+        id: TaskId,
+        actor: ActorId,
+        note: String,
+        result: String,
+    ) -> Result<(), KanbanError> {
+        let _ = result;
+        self.transition(id, TaskState::Done, actor, Some(note))
     }
 }
 

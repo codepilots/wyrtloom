@@ -120,6 +120,7 @@ impl CoreContractVersions {
         m.insert("wyrtloom.persistence".into(), SemVer::new(0, 1, 0));
         m.insert("wyrtloom.users".into(),       SemVer::new(0, 1, 0));
         m.insert("wyrtloom.client_auth".into(), SemVer::new(0, 1, 0));
+        m.insert("wyrtloom.frontend".into(),    SemVer::new(0, 1, 0));
         Self(m)
     }
 

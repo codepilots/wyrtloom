@@ -10,7 +10,8 @@ the security review it was built from, and what it does not do.
   `dlopen`, no search path and no download, so editing the config cannot introduce code.
 - **The catalog is the authority on what a plugin is.** Its name, version, class and contract
   are constants beside its constructor. Its required capabilities are computed from the wiring it
-  will actually get: the directory of its database file, or the host in `base_url`.
+  will actually get: the directory of its database file, the host in `base_url`, or the address and
+  files in the dashboard's settings.
 - **The config entry is the operator's approval.** It must restate the plugin's version, class and
   contract exactly, and its capabilities must cover the required ones.
 - **`[security]` is the limit.** Every declared capability must also be allowed by the policy.
@@ -22,7 +23,7 @@ So `required ⊆ declared ⊆ policy`, and any gap stops the boot.
 1. Load and validate the config, once.
 2. Match each enabled entry to the catalog. Disabled entries are ignored.
 3. Check that exactly one plugin provides each of kanban, provider, logger, sandbox and
-   escalation. The bus is optional.
+   escalation. The bus and the frontend are optional.
 4. Run `Bootstrapper::run_with` under the `[security]` policy.
 5. Only then construct plugins, so nothing opens a file or builds a client before it is verified.
 
@@ -30,8 +31,8 @@ So `required ⊆ declared ⊆ policy`, and any gap stops the boot.
 
 Database paths come from `[storage]` (falling back to `WYRTLOOM_KANBAN_DB` /
 `WYRTLOOM_LOGGER_DB`, then to memory) and the provider from `[provider]`, because the dashboard
-API reads the same tables. `[plugin.settings]` is refused for built-in plugins: an ignored
-setting would leave an operator believing it had taken effect.
+API reads the same tables. `[plugin.settings]` is accepted only by the dashboard, which rejects
+unknown keys, and refused for every other plugin: an ignored setting would leave an operator believing it had taken effect.
 
 ## Security review
 
@@ -54,7 +55,6 @@ setting would leave an operator believing it had taken effect.
   `PUT /api/config`. Changes apply at the next start.
 - Capabilities of unsafe plugins are checked at boot and not enforced at run time. Paths are
   compared as text, so a symlink inside an allowed directory can lead out of it.
-- The dashboard API lists these entries but still wires its own plugins in code.
 
 ## Choosing a provider
 

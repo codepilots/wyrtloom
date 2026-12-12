@@ -24,6 +24,8 @@ each component documents itself in its own repo (linked below).
   a worked skeleton).
 - **[plugin-loading.md](plugin-loading.md)** — how `wyrtloom.toml` selects plugins, what is checked
   before they start, and the security review behind it.
+- **[runtime.md](runtime.md)** — `wyrtloom serve`: how requested tasks are run, how frontends such
+  as the dashboard plug in, crash recovery, and the security review.
 - **[development.md](development.md)** — toolchain, repo layout, per-repo build/test, and the
   test-first / code-review / security-audit conventions.
 

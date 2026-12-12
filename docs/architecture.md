@@ -204,6 +204,7 @@ repository**. The in-tree `crates/` mirror the default v0.1 implementations.
 | `wyrtloom.sandbox` | `sandbox::SandboxRuntime` | `plugin-sandbox-wasmtime` |
 | `wyrtloom.bus` | `bus::MessageBus` | `plugin-bus-tokio` (in-process Tokio channels) |
 | `wyrtloom.escalation` | `escalation::HumanEscalation` | `plugin-escalation-cli` |
+| `wyrtloom.frontend` | `frontend::Frontend` | `wyrtloom-dashboard-api` ([runtime.md](runtime.md)) |
 | *(core, not a plugin)* | `security::SecurityModule` / `SecurityPolicy` | — |
 | *(core, not a plugin)* | `plugin::PluginManifest` / `PluginRegistry` / `Capability` | — |
 | *(core, not a plugin)* | `canon::CanonicalEncoder` | — |

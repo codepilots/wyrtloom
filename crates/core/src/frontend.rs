@@ -1,0 +1,51 @@
+//! Contract for a frontend: a plugin that presents the core's state to people
+//! and records what they ask for. See `docs/runtime.md`.
+//!
+//! A frontend is handed everything it may touch. It opens none of the core's
+//! storage itself, and is given no LLM provider, so it cannot run an agent: it
+//! asks for a run with [`KanbanBoard::request_run`].
+
+use crate::kanban::KanbanBoard;
+use crate::logger::{CallLog, CallLogger, LogError};
+use std::sync::Arc;
+use thiserror::Error;
+
+/// Read-only access to the call log, so a frontend cannot add entries.
+pub trait CallHistory: Send + Sync {
+    fn calls(&self) -> Result<Vec<CallLog>, LogError>;
+}
+
+/// The only way to turn a logger into a [`CallHistory`]. The logger is private,
+/// so holders of the view cannot get back to `record`.
+pub struct ReadOnlyLog(Arc<dyn CallLogger>);
+
+impl ReadOnlyLog {
+    pub fn new(logger: Arc<dyn CallLogger>) -> Self {
+        Self(logger)
+    }
+}
+
+impl CallHistory for ReadOnlyLog {
+    fn calls(&self) -> Result<Vec<CallLog>, LogError> {
+        self.0.all_logs()
+    }
+}
+
+/// What the host lends to a frontend.
+#[derive(Clone)]
+pub struct CoreHandles {
+    pub board: Arc<dyn KanbanBoard>,
+    pub calls: Arc<dyn CallHistory>,
+    /// The `wyrtloom.toml` the host was started with.
+    pub config_path: String,
+}
+
+#[derive(Error, Debug)]
+#[error("frontend failed: {0}")]
+pub struct FrontendError(pub String);
+
+pub trait Frontend: Send + Sync {
+    /// Serve until something fails. Blocks the calling thread, which must not be
+    /// inside an async runtime; an implementation may start its own.
+    fn serve(&self, core: CoreHandles) -> Result<(), FrontendError>;
+}

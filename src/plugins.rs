@@ -2,6 +2,7 @@
 //! catalog compiled in here; it never supplies code. The design and its security
 //! review are in `docs/plugin-loading.md`.
 
+use std::fs::File;
 use std::path::{Component, Path};
 use std::sync::Arc;
 
@@ -11,9 +12,10 @@ use plugin_kanban_sqlite::SqliteKanbanBoard;
 use plugin_logger_sqlite::SqliteCallLogger;
 use plugin_provider_ollama::OllamaProvider;
 use plugin_sandbox_wasmtime::WasmtimeSandbox;
-use wyrtloom_config::{Config, PluginEntry, ProviderSection};
+use wyrtloom_config::{Config, PluginEntry, ProviderSection, Settings};
 use wyrtloom_core::bootstrap::{BootstrappedSystem, Bootstrapper};
 use wyrtloom_core::escalation::HumanEscalation;
+use wyrtloom_core::frontend::Frontend;
 use wyrtloom_core::kanban::KanbanBoard;
 use wyrtloom_core::logger::CallLogger;
 use wyrtloom_core::plugin::{Capability, PluginClass, PluginManifest};
@@ -22,7 +24,17 @@ use wyrtloom_core::sandbox::SandboxRuntime;
 use wyrtloom_core::security::{SecurityModule, SecurityPolicy};
 use wyrtloom_core::storage::validate_db_path;
 use wyrtloom_core::types::SemVer;
+use wyrtloom_dashboard_api::server::{Dashboard, Settings as DashboardSettings};
 use wyrtloom_provider_nous::NousProvider;
+
+/// What this process was started to do.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Run one example task and exit. Starts no frontend.
+    Demo,
+    /// Run requested tasks, with the frontend if one is enabled, until stopped.
+    Serve,
+}
 
 /// What the host hands to plugins when it constructs them.
 pub struct Wiring {
@@ -31,19 +43,24 @@ pub struct Wiring {
     /// SQLite file for the call log; `None` keeps it in memory.
     pub logger_db: Option<String>,
     pub provider: ProviderSection,
-    /// Ask a human on the terminal rather than stopping when an agent blocks.
+    /// Ask a human on the terminal when an agent blocks.
     pub interactive: bool,
+    pub mode: Mode,
+    /// The config file in use, which a frontend may read and edit.
+    pub config_path: String,
 }
 
 impl Wiring {
     /// `[storage]` wins over the environment, so one file drives every host.
-    pub fn from_env(cfg: &Config) -> Self {
+    pub fn from_env(cfg: &Config, config_path: String, mode: Mode) -> Self {
         let env = |name| std::env::var(name).ok().filter(|p| !p.is_empty());
         Self {
             kanban_db: cfg.storage.kanban_db.clone().or_else(|| env("WYRTLOOM_KANBAN_DB")),
             logger_db: cfg.storage.logger_db.clone().or_else(|| env("WYRTLOOM_LOGGER_DB")),
             provider: cfg.provider.clone(),
             interactive: std::env::var_os("WYRTLOOM_INTERACTIVE").is_some(),
+            mode,
+            config_path,
         }
     }
 }
@@ -55,6 +72,11 @@ pub struct Plugins {
     pub logger: Arc<dyn CallLogger>,
     pub sandbox: Arc<dyn SandboxRuntime>,
     pub escalation: Arc<dyn HumanEscalation>,
+    /// Present when serving with a frontend enabled.
+    pub frontend: Option<Arc<dyn Frontend>>,
+    /// Held while serving: one worker per board, and one writer of the frontend's
+    /// audit log. The operating system releases it when the process ends.
+    pub lock: Option<File>,
 }
 
 /// How to construct a plugin, which also fixes the contract it provides.
@@ -64,6 +86,7 @@ enum Construct {
     Logger(fn(&Wiring) -> Result<Arc<dyn CallLogger>>),
     Sandbox(fn(&Wiring) -> Result<Arc<dyn SandboxRuntime>>),
     Escalation(fn(&Wiring) -> Result<Arc<dyn HumanEscalation>>),
+    Frontend(fn(&Settings) -> Result<Arc<dyn Frontend>>),
     /// Verified but not constructed: nothing in this host consumes a bus yet.
     Bus,
 }
@@ -76,6 +99,7 @@ impl Construct {
             Construct::Logger(_) => "wyrtloom.logger",
             Construct::Sandbox(_) => "wyrtloom.sandbox",
             Construct::Escalation(_) => "wyrtloom.escalation",
+            Construct::Frontend(_) => "wyrtloom.frontend",
             Construct::Bus => "wyrtloom.bus",
         }
     }
@@ -87,17 +111,20 @@ struct Builtin {
     /// Major, minor, patch. Each plugin's contract version equals its own.
     version: (u32, u32, u32),
     class: PluginClass,
-    /// The capabilities it needs under this wiring.
-    needs: fn(&Wiring) -> Result<Vec<Capability>>,
+    /// The capabilities it needs under this wiring and its own settings.
+    needs: fn(&Wiring, &Settings) -> Result<Vec<Capability>>,
+    /// Whether it reads `[plugin.settings]`. If not, having any is an error.
+    has_settings: bool,
     construct: Construct,
 }
 
 static CATALOG: &[Builtin] = &[
     Builtin {
         name: "plugin-kanban-sqlite",
-        version: (0, 2, 0),
+        version: (0, 3, 0),
         class: PluginClass::Unsafe,
-        needs: |w| db_needs(&w.kanban_db),
+        has_settings: false,
+        needs: |w, _| db_needs(&w.kanban_db),
         construct: Construct::Kanban(|w| {
             Ok(Arc::new(match &w.kanban_db {
                 Some(path) => SqliteKanbanBoard::open(path)?,
@@ -109,7 +136,8 @@ static CATALOG: &[Builtin] = &[
         name: "plugin-provider-ollama",
         version: (0, 1, 0),
         class: PluginClass::Unsafe,
-        needs: |w| provider_needs(w, "ollama"),
+        has_settings: false,
+        needs: |w, _| provider_needs(w, "ollama"),
         construct: Construct::Provider(|w| {
             Ok(Arc::new(OllamaProvider::new(w.provider.base_url.clone()).map_err(|e| anyhow!(e))?))
         }),
@@ -118,7 +146,8 @@ static CATALOG: &[Builtin] = &[
         name: "wyrtloom-provider-nous",
         version: (0, 1, 0),
         class: PluginClass::Unsafe,
-        needs: |w| provider_needs(w, "nous"),
+        has_settings: false,
+        needs: |w, _| provider_needs(w, "nous"),
         // The key comes from NOUS_API_KEY, never from the config, and the crate
         // refuses to send it anywhere but the hosted endpoint or loopback.
         construct: Construct::Provider(|w| {
@@ -129,7 +158,8 @@ static CATALOG: &[Builtin] = &[
         name: "plugin-logger-sqlite",
         version: (0, 1, 0),
         class: PluginClass::Unsafe,
-        needs: |w| db_needs(&w.logger_db),
+        has_settings: false,
+        needs: |w, _| db_needs(&w.logger_db),
         construct: Construct::Logger(|w| {
             Ok(Arc::new(match &w.logger_db {
                 Some(path) => SqliteCallLogger::open(path)?,
@@ -141,27 +171,53 @@ static CATALOG: &[Builtin] = &[
         name: "plugin-sandbox-wasmtime",
         version: (0, 1, 0),
         class: PluginClass::Safe,
-        needs: |_| Ok(vec![]),
+        has_settings: false,
+        needs: |_, _| Ok(vec![]),
         construct: Construct::Sandbox(|_| Ok(Arc::new(WasmtimeSandbox::new()?))),
     },
     Builtin {
         name: "plugin-escalation-cli",
         version: (0, 1, 0),
         class: PluginClass::Safe,
-        needs: |_| Ok(vec![]),
+        has_settings: false,
+        needs: |_, _| Ok(vec![]),
         construct: Construct::Escalation(|w| {
-            Ok(if w.interactive {
-                Arc::new(CliEscalation::new())
-            } else {
-                Arc::new(ScriptedEscalation::stop())
+            Ok(match (w.interactive, w.mode) {
+                (true, _) => Arc::new(CliEscalation::new()),
+                (false, Mode::Demo) => Arc::new(ScriptedEscalation::stop()),
+                // Not an option the pipeline knows, so it leaves the task blocked
+                // with the agent's reason, for someone to request again.
+                (false, Mode::Serve) => Arc::new(ScriptedEscalation::chose("leave-blocked")),
             })
+        }),
+    },
+    Builtin {
+        name: "wyrtloom-dashboard-api",
+        version: (0, 1, 0),
+        class: PluginClass::Unsafe,
+        has_settings: true,
+        needs: |w, settings| {
+            let settings = DashboardSettings::from_config(settings)?;
+            // It also writes the config file, through PUT /api/config.
+            let mut needs = vec![Capability::Network(settings.bind.ip().to_string())];
+            for path in settings.files().into_iter().chain([w.config_path.as_str()]) {
+                let need = writes_beside(path)?;
+                if !needs.contains(&need) {
+                    needs.push(need);
+                }
+            }
+            Ok(needs)
+        },
+        construct: Construct::Frontend(|settings| {
+            Ok(Arc::new(Dashboard::open(DashboardSettings::from_config(settings)?)?))
         }),
     },
     Builtin {
         name: "plugin-bus-tokio",
         version: (0, 1, 0),
         class: PluginClass::Safe,
-        needs: |_| Ok(vec![]),
+        has_settings: false,
+        needs: |_, _| Ok(vec![]),
         construct: Construct::Bus,
     },
 ];
@@ -171,6 +227,11 @@ fn db_needs(path: &Option<String>) -> Result<Vec<Capability>> {
     let Some(path) = path.as_deref().filter(|p| *p != ":memory:") else {
         return Ok(vec![]);
     };
+    Ok(vec![writes_beside(path)?])
+}
+
+/// Writing a file takes write access to its directory, for journals and locks.
+fn writes_beside(path: &str) -> Result<Capability> {
     validate_db_path(path).map_err(|e| anyhow!(e))?;
     let dir = Path::new(path).parent().unwrap_or(Path::new(""));
     // Spell relative directories from ".", as policies and manifests do.
@@ -179,13 +240,13 @@ fn db_needs(path: &Option<String>) -> Result<Vec<Capability>> {
         .filter(|c| !matches!(c, Component::CurDir))
         .map(|c| c.as_os_str().to_string_lossy())
         .collect();
-    Ok(vec![Capability::FileWrite(if dir.is_absolute() {
+    Ok(Capability::FileWrite(if dir.is_absolute() {
         dir.to_string_lossy().into_owned()
     } else if relative.is_empty() {
         ".".into()
     } else {
         format!("./{}", relative.join("/"))
-    })])
+    }))
 }
 
 /// A provider reaches the host in `[provider] base_url`, and must be the one that
@@ -207,6 +268,7 @@ fn provider_needs(wiring: &Wiring, name: &str) -> Result<Vec<Capability>> {
 /// them. Any mismatch is an error; there is no fallback set.
 pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugins)> {
     let mut selected: Vec<&'static Builtin> = vec![];
+    let mut frontend = None;
     let mut bootstrapper = Bootstrapper::new();
     for entry in cfg.plugins.iter().filter(|p| p.enabled) {
         let name = &entry.manifest.name;
@@ -215,6 +277,9 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
         let contract = builtin.construct.contract();
         if let Some(other) = selected.iter().find(|b| b.construct.contract() == contract) {
             bail!("plugins '{}' and '{name}' both provide {contract}; enable only one", other.name);
+        }
+        if let Construct::Frontend(f) = &builtin.construct {
+            frontend = Some((builtin.name, f, &entry.settings));
         }
         selected.push(builtin);
         bootstrapper.register_plugin(entry.manifest.clone(), || Arc::new(()));
@@ -245,15 +310,44 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
     fn start<T>((name, f): (&str, &fn(&Wiring) -> Result<T>), wiring: &Wiring) -> Result<T> {
         f(wiring).with_context(|| format!("plugin '{name}' failed to start"))
     }
+    let serving = wiring.mode == Mode::Serve;
+    // Before anything else: opening the frontend's audit log writes to its anchor,
+    // which must not happen under a runtime that is already using it.
+    let lock = serving.then(|| lock_board(wiring)).transpose()?;
     let plugins = Plugins {
+        lock,
         // First, so that a missing API key is reported before databases are created.
         provider: start(provider, wiring)?,
         kanban: start(kanban, wiring)?,
         logger: start(logger, wiring)?,
         sandbox: start(sandbox, wiring)?,
         escalation: start(escalation, wiring)?,
+        frontend: frontend
+            .filter(|_| serving)
+            .map(|(name, open, settings)| {
+                open(settings).with_context(|| format!("plugin '{name}' failed to start"))
+            })
+            .transpose()?,
     };
     Ok((sys, plugins))
+}
+
+/// Make this process the board's only worker.
+fn lock_board(wiring: &Wiring) -> Result<File> {
+    let db = wiring
+        .kanban_db
+        .as_deref()
+        .filter(|p| *p != ":memory:")
+        .context("serving needs a board on disk; set [storage] kanban_db")?;
+    let path = format!("{db}.worker.lock");
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening {path}"))?;
+    file.try_lock().map_err(|e| anyhow!("another runtime is already serving {db}: {e}"))?;
+    Ok(file)
 }
 
 /// Match an entry to its catalog plugin and check that it describes that plugin
@@ -279,9 +373,12 @@ fn approve(entry: &PluginEntry, wiring: &Wiring) -> Result<&'static Builtin> {
         declared.implements == [(contract.to_string(), version.clone())],
         "implements must be exactly {contract} {version}"
     );
-    ensure!(entry.settings.is_empty(), "takes no settings; use [storage] and [provider]");
+    ensure!(
+        builtin.has_settings || entry.settings.is_empty(),
+        "takes no settings; use [storage] and [provider]"
+    );
 
-    let needed = (builtin.needs)(wiring)?;
+    let needed = (builtin.needs)(wiring, &entry.settings)?;
     // Judge coverage with the security module itself, treating the declared
     // capabilities as the policy, so both checks share one set of matching rules.
     let required = PluginManifest { capabilities: needed.clone(), ..declared.clone() };
@@ -333,6 +430,8 @@ mod tests {
             logger_db: None,
             provider: cfg.provider.clone(),
             interactive: false,
+            mode: Mode::Demo,
+            config_path: "wyrtloom.toml".into(),
         }
     }
 
@@ -411,15 +510,15 @@ mod tests {
     fn a_duplicate_provider_of_a_contract_is_refused() {
         let cfg = config(&format!(
             "{SHIPPED}\n{}",
-            &SHIPPED[SHIPPED.rfind("[[plugin]]").unwrap()..]
+            "[[plugin]]\nname = \"plugin-bus-tokio\"\nversion = \"0.1.0\"\nclass = \"safe\"\nimplements = [{ contract = \"wyrtloom.bus\", version = \"0.1.0\" }]\n"
         ));
         assert_refused(&cfg, &in_memory(&cfg), "both provide wyrtloom.bus");
     }
 
     #[test]
     fn misdescribing_a_plugin_is_refused() {
-        let version = edited("version      = \"0.2.0\"", "version = \"0.3.0\"");
-        assert_refused(&version, &in_memory(&version), "version must be 0.2.0");
+        let version = edited("version      = \"0.3.0\"", "version = \"0.2.0\"");
+        assert_refused(&version, &in_memory(&version), "version must be 0.3.0");
 
         // "safe" skips the capability gate, so this is the lie that matters.
         let class = edited(
@@ -440,7 +539,7 @@ mod tests {
 
     #[test]
     fn a_declared_capability_outside_the_policy_is_refused() {
-        let cfg = edited("network_allowlist   = [\"localhost\"]", "network_allowlist = []");
+        let cfg = edited("network_allowlist   = [\"localhost\", ", "network_allowlist = [");
         assert_refused(&cfg, &in_memory(&cfg), "capability denied");
     }
 
@@ -463,8 +562,8 @@ mod tests {
             ("name     = \"ollama\"", "name = \"nous\""),
             ("http://localhost:11434", "https://inference-api.nousresearch.com/v1"),
             (
-                "network_allowlist   = [\"localhost\"]",
-                "network_allowlist = [\"inference-api.nousresearch.com\"]",
+                "network_allowlist   = [\"localhost\", ",
+                "network_allowlist = [\"inference-api.nousresearch.com\", ",
             ),
             (
                 "enabled      = true\nname         = \"plugin-provider-ollama\"",
@@ -511,7 +610,10 @@ mod tests {
 
     #[test]
     fn settings_are_refused_rather_than_ignored() {
-        let cfg = config(&format!("{SHIPPED}\n[plugin.settings]\ncapacity = 5\n"));
+        let cfg = edited(
+            "name       = \"plugin-bus-tokio\"",
+            "settings = { capacity = 5 }\nname = \"plugin-bus-tokio\"",
+        );
         assert_refused(&cfg, &in_memory(&cfg), "takes no settings");
     }
 
@@ -554,5 +656,44 @@ mod tests {
         for bad in ["../k.db", "file:%2e%2e/k.db"] {
             assert!(db_needs(&Some(bad.into())).is_err(), "{bad}");
         }
+    }
+
+    // ── The frontend ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn dashboard_settings_drive_its_capabilities() {
+        let exposed = edited("bind             = \"127.0.0.1:7878\"", "bind = \"0.0.0.0:7878\"");
+        assert_refused(&exposed, &in_memory(&exposed), "Network(\"0.0.0.0\")");
+        let moved = edited("\"dashboard-data/audit.jsonl\"", "\"/var/log/audit.jsonl\"");
+        assert_refused(&moved, &in_memory(&moved), "FileWrite(\"/var/log\")");
+        let typo = edited("audit_file       =", "audit_fle =");
+        assert_refused(&typo, &in_memory(&typo), "audit_fle");
+    }
+
+    #[test]
+    fn the_demo_starts_no_frontend() {
+        let cfg = config(SHIPPED);
+        let (_, plugins) = boot(&cfg, &in_memory(&cfg)).unwrap();
+        assert!(plugins.frontend.is_none() && plugins.lock.is_none());
+    }
+
+    #[test]
+    fn serving_needs_a_board_on_disk() {
+        let cfg = config(SHIPPED);
+        let wiring = Wiring { mode: Mode::Serve, ..in_memory(&cfg) };
+        assert_refused(&cfg, &wiring, "serving needs a board on disk");
+    }
+
+    #[test]
+    fn only_one_runtime_may_serve_a_board() {
+        let dir = std::env::temp_dir().join(format!("wyrtloom-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let cfg = config(SHIPPED);
+        let wiring = with_board_at(&cfg, dir.join("k.db").to_str().unwrap());
+        let held = lock_board(&wiring).unwrap();
+        assert!(lock_board(&wiring).unwrap_err().to_string().contains("already serving"));
+        drop(held);
+        assert!(lock_board(&wiring).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

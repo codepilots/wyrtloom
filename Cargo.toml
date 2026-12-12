@@ -58,6 +58,7 @@ wyrtloom-core               = { workspace = true }
 wyrtloom-config             = { path = "../wyrtloom-config" }
 plugin-kanban-sqlite        = { path = "crates/plugin-kanban-sqlite" }
 plugin-provider-ollama      = { path = "crates/plugin-provider-ollama" }
+wyrtloom-dashboard-api      = { path = "../wyrtloom-dashboard-api" }
 wyrtloom-provider-nous      = { path = "../wyrtloom-provider-nous" }
 plugin-sandbox-wasmtime     = { path = "crates/plugin-sandbox-wasmtime" }
 plugin-logger-sqlite        = { path = "crates/plugin-logger-sqlite" }

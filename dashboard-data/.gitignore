@@ -1,0 +1,3 @@
+# The dashboard's users, session key and audit log live here. Never commit them.
+*
+!.gitignore

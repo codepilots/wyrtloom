@@ -5,11 +5,12 @@
 [security]
 # Exactly what the demo's registered plugins declare and nothing more.
 # The two SQLite plugins write under the working directory; the Ollama
-# provider talks to localhost. Default bootstrap is deny-all, so these
+# provider talks to localhost, and the dashboard listens on 127.0.0.1.
+# Default bootstrap is deny-all, so these
 # grants are spelled out explicitly.
 file_read_prefixes  = []
 file_write_prefixes = ["."]
-network_allowlist   = ["localhost"]
+network_allowlist   = ["localhost", "127.0.0.1"]
 allow_shell = false
 allow_git   = false
 
@@ -22,10 +23,8 @@ base_url = "http://localhost:11434"
 model    = "llama3.2:3b"
 
 [storage]
-# Shared SQLite backing files: both the runtime (cargo run) and the dashboard
-# API (--kanban-db / --logger-db defaults) open these, so a task the runtime
-# completes is visible in the web UI and vice-versa. Override per process with
-# WYRTLOOM_KANBAN_DB / --kanban-db if needed.
+# The core's SQLite files. `wyrtloom serve` opens them and lends them to the
+# dashboard, which opens neither itself.
 kanban_db = "kanban.db"
 logger_db = "logger.db"
 
@@ -38,15 +37,16 @@ logger_db = "logger.db"
 
 [[plugin]]
 name         = "plugin-kanban-sqlite"
-version      = "0.2.0"
+version      = "0.3.0"
 class        = "unsafe"
-implements   = [{ contract = "wyrtloom.kanban", version = "0.2.0" }]
+implements   = [{ contract = "wyrtloom.kanban", version = "0.3.0" }]
 capabilities = [{ kind = "file_write", target = "." }]
 
 # Exactly one provider may be enabled. To use Nous instead of Ollama:
 #   1. [provider]: name = "nous", model = "Hermes-4-70B" (or another Nous model),
 #      base_url = "https://inference-api.nousresearch.com/v1"
-#   2. [security]: network_allowlist = ["inference-api.nousresearch.com"]
+#   2. [security]: in network_allowlist, replace "localhost" with
+#      "inference-api.nousresearch.com"
 #   3. swap the two `enabled` flags below
 #   4. set NOUS_API_KEY in the environment; never put the key in this file
 [[plugin]]
@@ -89,3 +89,24 @@ name       = "plugin-bus-tokio"
 version    = "0.1.0"
 class      = "safe"
 implements = [{ contract = "wyrtloom.bus", version = "0.1.0" }]
+
+# The dashboard: a frontend that shows the core's state and queues task runs. It
+# starts with `wyrtloom serve`, never with the demo. Set enabled = false to serve
+# without it. See docs/runtime.md for how to create the first user.
+[[plugin]]
+name         = "wyrtloom-dashboard-api"
+version      = "0.1.0"
+class        = "unsafe"
+implements   = [{ contract = "wyrtloom.frontend", version = "0.1.0" }]
+capabilities = [
+    { kind = "file_write", target = "." },
+    { kind = "network", target = "127.0.0.1" },
+]
+
+[plugin.settings]
+bind             = "127.0.0.1:7878"
+store            = "dashboard-data/store.db"
+session_key_file = "dashboard-data/session.key"
+audit_file       = "dashboard-data/audit.jsonl"
+# Exact origins of web pages served from elsewhere, e.g. ["http://localhost:5173"].
+cors_origins     = []

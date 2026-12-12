@@ -51,13 +51,15 @@ The contract ids and their v0.1 floor versions come from
 | `wyrtloom.persistence` | `0.1.0` |
 | `wyrtloom.users` | `0.1.0` |
 | `wyrtloom.client_auth` | `0.1.0` |
+| `wyrtloom.frontend` | `0.1.0` |
 
 ---
 
 ## 1. `KanbanBoard` — `wyrtloom.kanban`
 
 - **Contract id / version:** `wyrtloom.kanban` — floor `0.1.0`; `plugin-kanban-sqlite`
-  **declares `0.2.0`** (adds the defaulted `list`).
+  **declares `0.3.0`** (`0.2.0` added the defaulted `list`; `0.3.0` added run requests
+  and stored results).
 - **Source:** `kanban.rs`
 - **Implemented by:** `plugin-kanban-sqlite`
 
@@ -89,6 +91,17 @@ pub trait KanbanBoard: Send + Sync {
         let _ = query;
         Err(KanbanError::Storage("enumeration not supported by this board".into()))
     }
+
+    // Contract v0.3.0, all defaulted. See runtime.md for how they fit together.
+
+    /// Ask for the task to be run: moves it to `Ready` and stores the prompt.
+    fn request_run(&self, id: TaskId, actor: ActorId, prompt: Option<String>)
+        -> Result<(), KanbanError>;
+    /// The oldest requested task that is ready and unclaimed. Does not consume it.
+    fn next_run(&self) -> Result<Option<Task>, KanbanError>;
+    /// Store the result and move the task to `Done` together.
+    fn complete(&self, id: TaskId, actor: ActorId, note: String, result: String)
+        -> Result<(), KanbanError>;
 }
 ```
 
@@ -106,6 +119,9 @@ pub struct Task {
     pub block_reason: Option<BlockReason>,
     pub history: Vec<StateChange>,
     pub created_at: Timestamp,
+    pub prompt: Option<String>,   // None: the title
+    pub result: Option<String>,
+    pub run_requested: bool,
 }
 
 pub struct NewTask { pub title: String, pub actor: ActorId, pub depends_on: Vec<TaskId> }
@@ -639,7 +655,33 @@ pub enum EscalationError { Interrupted, Io(String) }
 
 ---
 
-## 10. Core, not plugins
+## 10. `Frontend` — `wyrtloom.frontend`
+
+- **Contract id / version:** `wyrtloom.frontend` — `0.1.0`
+- **Source:** `frontend.rs`
+- **Implemented by:** `wyrtloom-dashboard-api`
+
+```rust
+pub trait Frontend: Send + Sync {
+    /// Show the core's state and take requests until it fails.
+    fn serve(&self, core: CoreHandles) -> Result<(), FrontendError>;
+}
+
+pub struct CoreHandles {
+    pub board: Arc<dyn KanbanBoard>,
+    pub calls: Arc<dyn CallHistory>,   // read-only
+    pub config_path: String,
+}
+```
+
+- `serve` blocks and is called outside any async runtime; start your own if you need one.
+- A frontend is never given the provider. It asks for work with `KanbanBoard::request_run`.
+
+Design and security review: [runtime.md](runtime.md).
+
+---
+
+## 11. Core, not plugins
 
 These live in core and have no plugin implementation — they are the kernel itself.
 

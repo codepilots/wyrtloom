@@ -107,7 +107,8 @@ The Rust toolchain is not on the default `PATH` in this environment. Put it on
 export PATH="/home/autumn/.hermes/profiles/coder/home/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:$PATH"
 ```
 
-The workspace needs the `wyrtloom-config` and `wyrtloom-provider-nous` repos checked out beside it.
+The workspace needs these repos checked out beside it: `wyrtloom-config`, `wyrtloom-provider-nous`,
+`wyrtloom-dashboard-api`, `wyrtloom-store-sqlite`, `wyrtloom-users` and `wyrtloom-clientauth-tofu`.
 Then build and test from the `wyrtloom` repo root:
 
 ```sh
@@ -168,14 +169,16 @@ The Ollama provider talks to a local Ollama instance on `localhost`; without one
 running, the pipeline still demonstrates the bootstrap, security, and sandbox
 flow.
 
-## The dashboard
+## Running tasks and the dashboard
 
-The demo binary is a CLI. For a graphical, multi-user, RBAC-controlled view of
-the Kanban board, plugins, logs, and the audit chain, run the **dashboard**: the
-`wyrtloom-dashboard-api` service plus the `wyrtloom-dashboard-web` SPA. Point the
-dashboard's `--kanban-db` (and optionally `--logger-db`) at the same SQLite files
-you passed to the demo via `WYRTLOOM_KANBAN_DB` / `WYRTLOOM_LOGGER_DB` to observe
-live board state.
+```sh
+cargo run -- serve
+```
+
+This keeps running: it executes the tasks people request and serves the **dashboard**, a
+graphical, multi-user, RBAC-controlled view of the board, plugins, logs and audit chain. The
+dashboard is the `wyrtloom-dashboard-api` plugin plus the `wyrtloom-dashboard-web` SPA. Create the
+first user before you start it. How it fits together is in [runtime.md](runtime.md).
 
 - Operators: see [deployment.md](https://github.com/codepilots/wyrtloom-dashboard-api/blob/main/docs/deployment.md) to build, provision, and run it.
 - End users: see [dashboard-user-guide.md](https://github.com/codepilots/wyrtloom-dashboard-web/blob/main/docs/dashboard-user-guide.md).
