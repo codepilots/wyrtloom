@@ -61,6 +61,7 @@ plugin-provider-ollama      = { path = "crates/plugin-provider-ollama" }
 wyrtloom-dashboard-api      = { path = "../wyrtloom-dashboard-api" }
 wyrtloom-provider-hermes    = { path = "../wyrtloom-provider-hermes" }
 wyrtloom-provider-nous      = { path = "../wyrtloom-provider-nous" }
+wyrtloom-workspace-git      = { path = "../wyrtloom-workspace-git" }
 plugin-sandbox-wasmtime     = { path = "crates/plugin-sandbox-wasmtime" }
 plugin-logger-sqlite        = { path = "crates/plugin-logger-sqlite" }
 plugin-escalation-cli       = { path = "crates/plugin-escalation-cli" }
@@ -73,3 +74,6 @@ wat.workspace       = true
 serde_json.workspace  = true
 serde.workspace       = true
 url.workspace         = true
+
+[dev-dependencies]
+tempfile = "3"

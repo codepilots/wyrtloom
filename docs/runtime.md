@@ -39,14 +39,19 @@ each time, and a half-finished call may already have been billed. The worker onl
 started itself, told by its agent id in the history. A task it had claimed but not yet started goes
 back to `Backlog`.
 
-That is safe only with one worker per board, so `serve` holds an exclusive lock on
+`[worker] parallel` starts several workers, each with an agent id of its own (`agent:wyrtloom-worker`,
+`…-2`, and so on). They share a board safely because claiming is atomic. Recovery runs once, before any
+of them starts, and covers the whole family.
+
+That is safe only with one process per board, so `serve` holds an exclusive lock on
 `<kanban_db>.worker.lock` and refuses to start if another process has it. The operating system
 releases it when the process ends, however it ends.
 
 ## The frontend contract
 
-`wyrtloom.frontend` 0.1.0 (`core/src/frontend.rs`): `Frontend::serve(CoreHandles)` runs until it
-fails. The handles are the board, a read-only view of the call log, and the config path. Frontends are
+`wyrtloom.frontend` 0.2.0 (`core/src/frontend.rs`): `Frontend::serve(CoreHandles)` runs until it
+fails. The handles are the board, a read-only view of the call log, the
+workspace if projects are set up ([git-and-locks.md](git-and-locks.md)), and the config path. Frontends are
 optional, and the runtime works without one. If the frontend or the worker stops, the process
 exits with an error rather than carrying on half alive.
 
@@ -58,7 +63,7 @@ exits with an error rather than carrying on half alive.
 | A frontend forges call-log entries | It gets `CallHistory`, which can only read |
 | Starting the runtime runs old `Ready` tasks | Only explicit requests run |
 | A crashing task loops and burns money | Interrupted tasks are blocked, not retried |
-| Two workers run one task, or one "recovers" the other's | The claim is atomic; a file lock allows one worker per board |
+| Two workers run one task, or one "recovers" the other's | The claim is atomic; a file lock allows one process per board, and its workers have separate ids |
 | The dashboard is exposed by a config edit | Its bind address is a `network` capability, so `[security]` must allow it as well, and the plain-HTTP guard still applies |
 | A one-time audit enrolment flag is left on in the config | It is not a setting; it is an action of the provisioning command |
 

@@ -52,14 +52,16 @@ The contract ids and their v0.1 floor versions come from
 | `wyrtloom.users` | `0.1.0` |
 | `wyrtloom.client_auth` | `0.1.0` |
 | `wyrtloom.frontend` | `0.1.0` |
+| `wyrtloom.workspace` | `0.1.0` |
 
 ---
 
 ## 1. `KanbanBoard` — `wyrtloom.kanban`
 
 - **Contract id / version:** `wyrtloom.kanban` — floor `0.1.0`; `plugin-kanban-sqlite`
-  **declares `0.5.0`** (`0.2.0` added the defaulted `list`; `0.3.0` run requests and stored
-  results; `0.4.0` questions and answers; `0.5.0` delegation and waiting runs).
+  **declares `0.6.0`** (`0.2.0` added the defaulted `list`; `0.3.0` run requests and stored
+  results; `0.4.0` questions and answers; `0.5.0` delegation and waiting runs;
+  `0.6.0` project files and locks).
 - **Source:** `kanban.rs`
 - **Implemented by:** `plugin-kanban-sqlite`
 
@@ -128,6 +130,12 @@ pub trait KanbanBoard: Send + Sync {
     fn charge_call(&self, id: TaskId, limit: u32) -> Result<(), KanbanError>;
     /// Take back a run that has not started, or stop a waiting card and all below it.
     fn cancel(&self, id: TaskId, actor: ActorId) -> Result<(), KanbanError>;
+
+    // Contract v0.6.0, defaulted. See git-and-locks.md.
+
+    /// Mark a card done whose changes have just been merged.
+    fn accept_changes(&self, id: TaskId, question: Uuid, actor: ActorId)
+        -> Result<(), KanbanError>;
 }
 ```
 
@@ -149,9 +157,18 @@ pub struct Task {
     pub result: Option<String>,
     pub run_requested: bool,
     pub question: Option<Question>,   // a blocked agent waiting for an answer
+    pub parent: Option<TaskId>,
+    pub waiting_for: Vec<TaskId>,     // parts that are not done
+    pub run_when_ready: bool,
+    pub work: Option<Work>,           // project files it works on
+    pub holds_files: bool,
+    pub waiting_for_files: Option<TaskId>,
 }
 
-pub struct NewTask { pub title: String, pub actor: ActorId, pub depends_on: Vec<TaskId> }
+pub struct NewTask { pub title: String, pub actor: ActorId, pub depends_on: Vec<TaskId>,
+                     pub work: Option<Work> }
+
+pub struct Work { pub project: String, pub files: Vec<String>, pub reads: Vec<String> }
 
 pub struct BlockReason { pub reason: String, pub blocked_by: BlockedBy }
 pub enum BlockedBy { Human(ActorId), Dependency(TaskId) }
@@ -192,7 +209,8 @@ pub enum KanbanError {
 - Permit **only legal transitions**; reject others with `IllegalTransition`.
 - Promote `Todo → Ready` only when all `depends_on` are `Done`, else `DependenciesNotDone`.
 - Make `claim` **atomic**: a running task is held by exactly one worker; a second claim
-  fails with `AlreadyClaimed`.
+  fails with `AlreadyClaimed`. If the task has files, take them in the same step or refuse with
+  `FilesHeld`.
 - Require a `BlockReason` (with a `BlockedBy` target) to enter `Blocked`.
 - Record every transition as a `StateChange` (actor + timestamp) — the audit trail.
 - If they override `list`, honour `TaskQuery` filters; if they cannot enumerate, return
@@ -684,7 +702,7 @@ pub enum EscalationError { Interrupted, Io(String) }
 
 ## 10. `Frontend` — `wyrtloom.frontend`
 
-- **Contract id / version:** `wyrtloom.frontend` — `0.1.0`
+- **Contract id / version:** `wyrtloom.frontend` — floor `0.1.0`; `0.2.0` added `workspace`
 - **Source:** `frontend.rs`
 - **Implemented by:** `wyrtloom-dashboard-api`
 
@@ -697,6 +715,7 @@ pub trait Frontend: Send + Sync {
 pub struct CoreHandles {
     pub board: Arc<dyn KanbanBoard>,
     pub calls: Arc<dyn CallHistory>,   // read-only
+    pub workspace: Option<Arc<dyn Workspace>>,
     pub config_path: String,
 }
 ```
@@ -708,7 +727,35 @@ Design and security review: [runtime.md](runtime.md).
 
 ---
 
-## 11. Core, not plugins
+## 11. `Workspace` — `wyrtloom.workspace`
+
+- **Contract id / version:** `wyrtloom.workspace` — `0.1.0`
+- **Source:** `workspace.rs`
+- **Implemented by:** `wyrtloom-workspace-git`
+
+```rust
+pub trait Workspace: Send + Sync {
+    fn projects(&self) -> Vec<String>;
+    /// All or nothing; defaulted to a refusal.
+    fn set_projects(&self, projects: &[Project]) -> Result<(), WorkspaceError>;
+    fn open(&self, branch: &Branch, fresh: bool) -> Result<(), WorkspaceError>;
+    fn read(&self, branch: &Branch, paths: &[String]) -> Result<Vec<FileText>, WorkspaceError>;
+    fn commit(&self, branch: &Branch, writes: &[FileWrite], message: &str)
+        -> Result<(), WorkspaceError>;
+    fn changes(&self, branch: &Branch) -> Result<Option<Changes>, WorkspaceError>;
+    fn merge(&self, branch: &Branch, commit: &str, message: &str) -> Result<(), WorkspaceError>;
+}
+```
+
+Implementations must leave people's own branches and folders alone, follow no links out of the
+project, run none of its code, and allow every step to be repeated after a crash. Merge through
+`workspace::approve`, which also marks the card done.
+
+Design and security review: [git-and-locks.md](git-and-locks.md).
+
+---
+
+## 12. Core, not plugins
 
 These live in core and have no plugin implementation — they are the kernel itself.
 

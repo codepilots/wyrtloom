@@ -29,7 +29,7 @@ each component documents itself in its own repo (linked below).
 - **[blocked-agent-replies.md](blocked-agent-replies.md)** — answering a blocked agent
   from the dashboard: design and security review.
 - **[delegation.md](delegation.md)** — cards that create cards
-- **[git-and-locks.md](git-and-locks.md)** — a Git branch per card, and file locks (design, not built)
+- **[git-and-locks.md](git-and-locks.md)** — a Git branch per card, and file locks: how agents change files
 - **[development.md](development.md)** — toolchain, repo layout, per-repo build/test, and the
   test-first / code-review / security-audit conventions.
 
@@ -54,6 +54,7 @@ Per the one-repo-per-implementation rule, each plugin and the dashboard document
 | Client auth (TOFU ed25519/P-256) | `wyrtloom-clientauth-tofu` | [README](https://github.com/codepilots/wyrtloom-clientauth-tofu) · [SECURITY](https://github.com/codepilots/wyrtloom-clientauth-tofu/blob/main/SECURITY.md) |
 | LLM provider (Nous Portal) | `wyrtloom-provider-nous` | [README](https://github.com/codepilots/wyrtloom-provider-nous) · [SECURITY](https://github.com/codepilots/wyrtloom-provider-nous/blob/main/SECURITY.md) |
 | LLM provider (local Hermes Agent) | `wyrtloom-provider-hermes` | [README](https://github.com/codepilots/wyrtloom-provider-hermes) · [SECURITY](https://github.com/codepilots/wyrtloom-provider-hermes/blob/main/SECURITY.md) |
+| Project files (Git branches) | `wyrtloom-workspace-git` | [README](https://github.com/codepilots/wyrtloom-workspace-git) · [SECURITY](https://github.com/codepilots/wyrtloom-workspace-git/blob/main/SECURITY.md) |
 
 In-tree v0.1 plugins (Ollama provider, SQLite kanban/logger, wasmtime sandbox, tokio bus, CLI
 escalation) and the W1–W13 "Conversation" plugins live under `crates/` here, each with its own

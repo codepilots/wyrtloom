@@ -2,6 +2,26 @@
 
 ---
 
+## Git branches, file locks and parallel cards (2026-12-12)
+
+- **Agents can change files.** A card can name a project and the files it may change. The host sends
+  the contents, checks the agent's changes and commits them to a Git branch of the card's own. A person
+  looks over the diff and merges it into `wyrtloom/main`; your branches and checkouts are never changed.
+  Design and security review: `docs/git-and-locks.md`.
+- **File locks:** cards that want the same file or folder take turns, others need not wait.
+- **`[worker] parallel`** runs up to 8 cards at once. The default is 1, and it must stay 1 with a
+  provider that can run commands.
+- **Projects are managed on the dashboard** by an Admin, or as `[[project]]` in `wyrtloom.toml`. Off until
+  `allow_git` is true and the new plugin `wyrtloom-workspace-git` is enabled.
+- **Board contract 0.6.0, frontend contract 0.2.0**, and a new contract, `wyrtloom.workspace` 0.1.0.
+  Existing databases migrate in place.
+- **Building now needs `../wyrtloom-workspace-git`** checked out beside this repo.
+
+**Behaviour change:** a custom config must say version `0.6.0` for `plugin-kanban-sqlite` and `0.2.0`
+for `wyrtloom-dashboard-api`.
+
+---
+
 ## Cards that create cards (2026-12-12)
 
 - **An agent can propose to split its card.** An Operator approves the split, the parts run as cards

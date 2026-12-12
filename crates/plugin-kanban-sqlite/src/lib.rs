@@ -8,16 +8,17 @@
 ///         instead of silently substituting defaults.
 ///   022 – Raw rusqlite error strings are mapped to opaque categories before
 ///         being wrapped in KanbanError::Storage.
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use std::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 use wyrtloom_core::escalation::HumanResponse;
 use wyrtloom_core::kanban::{
     is_legal_transition, BlockReason, BlockedBy, Checkpoint, KanbanBoard, KanbanError, NewTask,
-    PartResult, Plan, Question, StateChange, Task, TaskQuery, TaskState,
+    Part, PartResult, Plan, Question, StateChange, Task, TaskQuery, TaskState, Work,
 };
 use wyrtloom_core::storage::validate_db_path;
 use wyrtloom_core::types::{ActorId, TaskId, Timestamp};
+use wyrtloom_core::workspace::{covers, overlap};
 
 pub struct SqliteKanbanBoard {
     conn: Mutex<Connection>,
@@ -91,6 +92,9 @@ impl SqliteKanbanBoard {
             // The split this card is a part of, and the one it waits for.
             ("split", "TEXT"),
             ("waiting_split", "TEXT"),
+            // The project files it works on, and whether it holds them.
+            ("work", "TEXT"),
+            ("locked", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             let exists: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name = ?1)",
@@ -151,12 +155,13 @@ impl SqliteKanbanBoard {
 impl KanbanBoard for SqliteKanbanBoard {
     fn create(&self, task: NewTask) -> Result<TaskId, KanbanError> {
         let id = Uuid::new_v4();
+        let work = task.work.map(Work::normalized).transpose().map_err(KanbanError::InvalidWork)?;
         let conn = self.lock()?;
         let depends_json =
             serde_json::to_string(&task.depends_on).map_err(|_| KanbanError::Storage("serialisation failed".into()))?;
         conn.execute(
-            "INSERT INTO tasks (id, title, state, actor, depends_on, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO tasks (id, title, state, actor, depends_on, created_at, work)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 id.to_string(),
                 task.title,
@@ -164,6 +169,7 @@ impl KanbanBoard for SqliteKanbanBoard {
                 task.actor,
                 depends_json,
                 Timestamp::now().0.to_rfc3339(),
+                work.as_ref().map(to_json).transpose()?,
             ],
         )
         .map_err(|e| KanbanError::Storage(format!("insert failed (code {})", sqlite_code(&e))))?;
@@ -188,18 +194,25 @@ impl KanbanBoard for SqliteKanbanBoard {
     }
 
     fn claim(&self, id: TaskId, worker: ActorId) -> Result<(), KanbanError> {
-        let conn = self.lock()?;
-        // Atomic conditional update — already correct in v0.1.
-        let rows = conn
-            .execute(
-                "UPDATE tasks SET actor = ?1 WHERE id = ?2 AND actor IS NULL AND state = 'Ready'",
+        self.in_transaction(|conn| {
+            // One statement decides who gets the card, and one transaction the files.
+            let claimed = exec(
+                conn,
+                "UPDATE tasks SET actor = ?1, locked = work IS NOT NULL
+                 WHERE id = ?2 AND actor IS NULL AND state = 'Ready'",
                 params![worker, id.to_string()],
-            )
-            .map_err(|e| KanbanError::Storage(format!("claim failed (code {})", sqlite_code(&e))))?;
-        if rows == 0 {
-            return Err(KanbanError::AlreadyClaimed);
-        }
-        Ok(())
+            )?;
+            if claimed == 0 {
+                return Err(KanbanError::AlreadyClaimed);
+            }
+            match work_of(conn, id)? {
+                Some(work) => match holder(conn, id, &work)? {
+                    Some(other) => Err(KanbanError::FilesHeld(other)),
+                    None => Ok(()),
+                },
+                None => Ok(()),
+            }
+        })
     }
 
     fn get(&self, id: TaskId) -> Result<Task, KanbanError> {
@@ -356,22 +369,13 @@ impl KanbanBoard for SqliteKanbanBoard {
 
     fn next_run(&self) -> Result<Option<Task>, KanbanError> {
         let conn = self.lock()?;
-        let id: Option<String> = conn
-            .query_row(
-                "SELECT id FROM tasks
-                 WHERE run_requested_at IS NOT NULL AND state = 'Ready' AND actor IS NULL
-                 ORDER BY run_requested_at, rowid LIMIT 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| KanbanError::Storage(format!("next run (code {})", sqlite_code(&e))))?;
-        id.map(|s| {
-            let id = Uuid::parse_str(&s)
-                .map_err(|_| KanbanError::Storage("integrity error: malformed task id".into()))?;
-            get_inner(&conn, id)
-        })
-        .transpose()
+        for id in queued(&conn)? {
+            let task = get_inner(&conn, id)?;
+            if task.waiting_for_files.is_none() {
+                return Ok(Some(task));
+            }
+        }
+        Ok(None)
     }
 
     fn complete(
@@ -403,10 +407,12 @@ impl KanbanBoard for SqliteKanbanBoard {
             if let Some(plan) = &question.plan {
                 check_plan(conn, id, plan)?;
             }
+            let locked = is_locked(conn, id)?;
             block_inner(conn, id, actor, question.block_reason())?;
+            // The run can go on from here, so its files stay as they are.
             conn.execute(
-                "UPDATE tasks SET question = ?1, checkpoint = ?2 WHERE id = ?3",
-                params![to_json(&question)?, to_json(&checkpoint)?, id.to_string()],
+                "UPDATE tasks SET question = ?1, checkpoint = ?2, locked = ?3 WHERE id = ?4",
+                params![to_json(&question)?, to_json(&checkpoint)?, locked, id.to_string()],
             )
             .map_err(|e| KanbanError::Storage(format!("question (code {})", sqlite_code(&e))))?;
             Ok(())
@@ -434,7 +440,8 @@ impl KanbanBoard for SqliteKanbanBoard {
                         blocked_by: BlockedBy::Human(actor.clone()),
                     };
                     conn.execute(
-                        "UPDATE tasks SET block_reason = ?1, question = NULL, checkpoint = NULL
+                        "UPDATE tasks SET block_reason = ?1, question = NULL, checkpoint = NULL,
+                                locked = 0
                          WHERE id = ?2",
                         params![to_json(&reason)?, id.to_string()],
                     )
@@ -462,6 +469,7 @@ impl KanbanBoard for SqliteKanbanBoard {
 
             // Moving the task drops the conversation, so take it out and put it back.
             let mut checkpoint = checkpoint_inner(conn, id)?.ok_or(KanbanError::QuestionClosed)?;
+            let locked = is_locked(conn, id)?;
             let note = match &guidance {
                 Some(text) => {
                     checkpoint.add_guidance(text);
@@ -472,11 +480,33 @@ impl KanbanBoard for SqliteKanbanBoard {
             transition_inner(conn, id, TaskState::Todo, actor.clone(), Some(note))?;
             transition_inner(conn, id, TaskState::Ready, actor, Some("run resumed".into()))?;
             conn.execute(
-                "UPDATE tasks SET checkpoint = ?1, run_requested_at = ?2 WHERE id = ?3",
-                params![to_json(&checkpoint)?, Timestamp::now().0.to_rfc3339(), id.to_string()],
+                "UPDATE tasks SET checkpoint = ?1, run_requested_at = ?2, locked = ?3 WHERE id = ?4",
+                params![to_json(&checkpoint)?, Timestamp::now().0.to_rfc3339(), locked, id.to_string()],
             )
             .map_err(storage)?;
             Ok(())
+        })
+    }
+
+    fn accept_changes(
+        &self,
+        id: TaskId,
+        question: Uuid,
+        actor: ActorId,
+    ) -> Result<(), KanbanError> {
+        self.in_transaction(|conn| {
+            let open = get_inner(conn, id)?.question.filter(|q| q.id == question);
+            let open = open.ok_or(KanbanError::QuestionClosed)?;
+            let changes =
+                open.changes.ok_or(KanbanError::InvalidAnswer("there are no changes to merge"))?;
+            let note = format!("changes merged ({})", changes.commit.get(..12).unwrap_or_default());
+            transition_inner(conn, id, TaskState::Done, actor, Some(note))?;
+            exec(
+                conn,
+                "UPDATE tasks SET result = ?1 WHERE id = ?2",
+                params![changes.result, id.to_string()],
+            )?;
+            after_done(conn, id)
         })
     }
 
@@ -553,6 +583,106 @@ fn is_awaited(conn: &Connection, card: &Links) -> Result<bool, KanbanError> {
     }
 }
 
+/// Cards with a run requested that nobody has taken, oldest request first.
+fn queued(conn: &Connection) -> Result<Vec<TaskId>, KanbanError> {
+    ids(
+        conn,
+        "SELECT id FROM tasks
+         WHERE run_requested_at IS NOT NULL AND state = 'Ready' AND actor IS NULL
+         ORDER BY run_requested_at, rowid",
+        [],
+    )
+}
+
+fn is_locked(conn: &Connection, id: TaskId) -> Result<bool, KanbanError> {
+    conn.query_row("SELECT locked FROM tasks WHERE id = ?1", params![id.to_string()], |r| r.get(0))
+        .map_err(|e| KanbanError::Storage(format!("files (code {})", sqlite_code(&e))))
+}
+
+fn work_of(conn: &Connection, id: TaskId) -> Result<Option<Work>, KanbanError> {
+    let json: Option<String> = conn
+        .query_row("SELECT work FROM tasks WHERE id = ?1", params![id.to_string()], |r| r.get(0))
+        .map_err(|e| KanbanError::Storage(format!("files (code {})", sqlite_code(&e))))?;
+    json.map(|s| serde_json::from_str(&s))
+        .transpose()
+        .map_err(|_| KanbanError::Storage("integrity error: malformed files".into()))
+}
+
+/// Whether two cards want to change the same file.
+fn clash(a: &Work, b: &Work) -> bool {
+    a.project == b.project && overlap(&a.files, &b.files)
+}
+
+/// The card that waits for this one as a part of itself, if any.
+fn awaiting_parent(conn: &Connection, id: TaskId) -> Result<Option<TaskId>, KanbanError> {
+    let card = links(conn, id)?;
+    Ok(if is_awaited(conn, &card)? { card.parent } else { None })
+}
+
+/// Another card that holds one of these files. Cards above this one lend it theirs.
+fn holder(conn: &Connection, id: TaskId, work: &Work) -> Result<Option<TaskId>, KanbanError> {
+    let mut family = vec![id];
+    while let Some(parent) = awaiting_parent(conn, family[family.len() - 1])? {
+        family.push(parent);
+    }
+    for other in ids(conn, "SELECT id FROM tasks WHERE locked = 1 ORDER BY rowid", [])? {
+        if !family.contains(&other) && work_of(conn, other)?.is_some_and(|w| clash(&w, work)) {
+            return Ok(Some(other));
+        }
+    }
+    Ok(None)
+}
+
+/// The card that a queued one has to let go first: one that holds its files, or one
+/// that has asked for them earlier. Without the second, a card that wants a whole
+/// folder could wait for ever while others keep taking files in it.
+fn waits_for(conn: &Connection, id: TaskId, work: &Work) -> Result<Option<TaskId>, KanbanError> {
+    if is_locked(conn, id)? {
+        return Ok(None);
+    }
+    if let Some(other) = holder(conn, id, work)? {
+        return Ok(Some(other));
+    }
+    // Parts queue only among themselves: a card outside waits for their parent, so
+    // waiting for that card in turn would never end.
+    let parent = awaiting_parent(conn, id)?;
+    for other in queued(conn)? {
+        if other == id {
+            break;
+        }
+        if awaiting_parent(conn, other)? == parent
+            && !is_locked(conn, other)?
+            && work_of(conn, other)?.is_some_and(|w| clash(&w, work))
+        {
+            return Ok(Some(other));
+        }
+    }
+    Ok(None)
+}
+
+/// The files of a part, which must be within those of the card it is split from.
+fn part_work(part: &Part, parent: Option<&Work>) -> Result<Option<Work>, KanbanError> {
+    if part.files.is_empty() && part.reads.is_empty() {
+        return Ok(None);
+    }
+    let parent = parent
+        .ok_or(KanbanError::PlanRefused("a part names files, but its card has no project"))?;
+    let work = Work {
+        project: parent.project.clone(),
+        files: part.files.clone(),
+        reads: part.reads.clone(),
+    };
+    let work = work.normalized().map_err(KanbanError::PlanRefused)?;
+    let within = |path: &String, of: &[String]| of.iter().any(|outer| covers(outer, path));
+    if !work.files.iter().all(|f| within(f, &parent.files)) {
+        return Err(KanbanError::PlanRefused("a part would change files that its card may not"));
+    }
+    if !work.reads.iter().all(|f| within(f, &parent.files) || within(f, &parent.reads)) {
+        return Err(KanbanError::PlanRefused("a part would read files that its card may not"));
+    }
+    Ok(Some(work))
+}
+
 /// The tree whose calls and cards this card counts towards.
 fn ensure_tree(conn: &Connection, id: TaskId) -> Result<String, KanbanError> {
     if let Some(tree) = links(conn, id)?.tree {
@@ -586,6 +716,10 @@ fn check_plan(conn: &Connection, id: TaskId, plan: &Plan) -> Result<String, Kanb
     if cards as usize + plan.parts.len() > plan.limits.max_cards as usize {
         return Err(KanbanError::PlanRefused("the starting card would have too many cards below it"));
     }
+    let work = work_of(conn, id)?;
+    for part in &plan.parts {
+        part_work(part, work.as_ref())?;
+    }
     let prompts: Vec<String> = plan.parts.iter().map(|p| normalized(&p.prompt)).collect();
     let mut above = Some(id);
     while let Some(id) = above {
@@ -610,15 +744,22 @@ fn split(
     let tree = check_plan(conn, id, plan)?;
     let depth = links(conn, id)?.depth + 1;
     let split = Uuid::new_v4().to_string();
+    let parent_work = work_of(conn, id)?;
     let mut children = vec![];
     for part in &plan.parts {
         let child = Uuid::new_v4();
         let now = Timestamp::now().0.to_rfc3339();
         exec(
             conn,
-            "INSERT INTO tasks (id, title, state, created_at, parent)
-             VALUES (?1, ?2, 'Backlog', ?3, ?4)",
-            params![child.to_string(), part.title, now, id.to_string()],
+            "INSERT INTO tasks (id, title, state, created_at, parent, work)
+             VALUES (?1, ?2, 'Backlog', ?3, ?4, ?5)",
+            params![
+                child.to_string(),
+                part.title,
+                now,
+                id.to_string(),
+                part_work(part, parent_work.as_ref())?.as_ref().map(to_json).transpose()?,
+            ],
         )?;
         let reason = format!("part of card {id}");
         request_run_inner(conn, child, actor.clone(), Some(part.prompt.clone()), &reason)?;
@@ -679,7 +820,8 @@ fn cancel_card(
     exec(
         conn,
         "UPDATE tasks SET state = 'Blocked', block_reason = ?1, run_requested_at = NULL,
-                question = NULL, checkpoint = NULL, waiting_split = NULL, run_when_ready = NULL
+                question = NULL, checkpoint = NULL, waiting_split = NULL, run_when_ready = NULL,
+                locked = 0
          WHERE id = ?2",
         params![to_json(&reason)?, task.id.to_string()],
     )?;
@@ -756,13 +898,14 @@ fn resume_parent(conn: &Connection, id: TaskId, split: &str) -> Result<(), Kanba
         return cancel_card(conn, &task, &actor, why);
     };
     checkpoint.add_results(results);
+    let locked = is_locked(conn, id)?;
     let note = "its parts are done".to_string();
     transition_inner(conn, id, TaskState::Todo, actor.clone(), Some(note))?;
     transition_inner(conn, id, TaskState::Ready, actor, Some("run resumed".into()))?;
     exec(
         conn,
-        "UPDATE tasks SET checkpoint = ?1, run_requested_at = ?2 WHERE id = ?3",
-        params![to_json(&checkpoint)?, Timestamp::now().0.to_rfc3339(), id.to_string()],
+        "UPDATE tasks SET checkpoint = ?1, run_requested_at = ?2, locked = ?3 WHERE id = ?4",
+        params![to_json(&checkpoint)?, Timestamp::now().0.to_rfc3339(), locked, id.to_string()],
     )?;
     Ok(())
 }
@@ -867,10 +1010,12 @@ fn transition_inner(
     }
 
     conn.execute(
-        // Any move ends a pending run request and whatever the task was blocked on.
+        // Any move ends a pending run request and whatever the task was blocked on. It
+        // also gives up the task's files, except to start the run they were taken for.
         "UPDATE tasks SET state = ?1, actor = NULL, block_reason = NULL, run_requested_at = NULL,
                           question = NULL, checkpoint = NULL, waiting_split = NULL,
-                          run_when_ready = NULL
+                          run_when_ready = NULL,
+                          locked = CASE WHEN ?1 = 'Running' THEN locked ELSE 0 END
          WHERE id = ?2",
         params![format!("{:?}", to), id.to_string()],
     )
@@ -895,7 +1040,8 @@ fn block_inner(
     let reason_json = serde_json::to_string(&reason)
         .map_err(|_| KanbanError::Storage("serialisation failed".into()))?;
     conn.execute(
-        "UPDATE tasks SET state = 'Blocked', block_reason = ?1 WHERE id = ?2",
+        // Nothing is kept to go on with, so the files are free: see `ask`.
+        "UPDATE tasks SET state = 'Blocked', block_reason = ?1, locked = 0 WHERE id = ?2",
         params![reason_json, id.to_string()],
     )
     .map_err(|e| KanbanError::Storage(format!("block update (code {})", sqlite_code(&e))))?;
@@ -991,9 +1137,17 @@ fn get_inner(conn: &Connection, id: TaskId) -> Result<Task, KanbanError> {
         .map(|dt| Timestamp(dt.with_timezone(&chrono::Utc)))
         .map_err(|_| KanbanError::Storage(format!("integrity error: malformed created_at '{}'", created_at_str)))?;
 
+    let work = work_of(conn, id)?;
+    let queued = run_requested && state == TaskState::Ready && actor.is_none();
+    let waiting_for_files = match &work {
+        Some(work) if queued => waits_for(conn, id, work)?,
+        _ => None,
+    };
+    let work_files = work.as_ref().is_some_and(|w| !w.files.is_empty());
     Ok(Task {
         id, title, state, actor, depends_on, block_reason, history, created_at, prompt, result,
-        run_requested, question, run_when_ready,
+        run_requested, question, run_when_ready, work, waiting_for_files,
+        holds_files: work_files && is_locked(conn, id)?,
         parent: parent.as_deref().map(parse_id).transpose()?,
         waiting_for: ids(
             conn,
@@ -1021,7 +1175,7 @@ mod tests {
     }
 
     fn new_task(title: &str) -> NewTask {
-        NewTask { title: title.into(), actor: "human:test".into(), depends_on: vec![] }
+        NewTask { title: title.into(), actor: "human:test".into(), depends_on: vec![], work: None }
     }
 
     #[test]
@@ -1108,6 +1262,7 @@ mod tests {
                 title: "main".into(),
                 actor: "h".into(),
                 depends_on: vec![dep_id],
+                work: None,
             })
             .unwrap();
         b.transition(task_id, TaskState::Todo, "a".into(), None).unwrap();
@@ -1229,7 +1384,7 @@ mod tests {
         let b = board();
         let dep = b.create(new_task("dep")).unwrap();
         let id = b
-            .create(NewTask { title: "t".into(), actor: "a".into(), depends_on: vec![dep] })
+            .create(NewTask { title: "t".into(), actor: "a".into(), depends_on: vec![dep], work: None })
             .unwrap();
         assert!(matches!(
             b.request_run(id, "x".into(), Some("p".into())),
@@ -1321,6 +1476,7 @@ mod tests {
             can_retry,
             asked_at: Timestamp::now(),
             plan: None,
+            changes: None,
         };
         let qid = question.id;
         let run = Checkpoint { reply: Some("REPLY".into()), attempts: 1, ..Checkpoint::new("p") };
@@ -1430,7 +1586,12 @@ mod tests {
     const LIMITS: Limits = Limits { max_depth: 3, max_parts: 5, max_cards: 20 };
 
     fn plan(prompts: &[&str]) -> Plan {
-        let part = |p: &&str| Part { title: format!("T {p}"), prompt: p.to_string() };
+        let part = |p: &&str| Part {
+            title: format!("T {p}"),
+            prompt: p.to_string(),
+            files: vec![],
+            reads: vec![],
+        };
         Plan { parts: prompts.iter().map(part).collect(), limits: LIMITS }
     }
 
@@ -1470,6 +1631,7 @@ mod tests {
             can_retry: true,
             asked_at: Timestamp::now(),
             plan: Some(plan),
+            changes: None,
         };
         let qid = question.id;
         b.ask(id, "agent".into(), question, saved()).unwrap();
@@ -1589,6 +1751,7 @@ mod tests {
                 can_retry: true,
                 asked_at: Timestamp::now(),
                 plan: None,
+                changes: None,
             };
             b.ask(parts[2], "agent".into(), question, saved()).unwrap();
 
@@ -1641,6 +1804,7 @@ mod tests {
             can_retry: false,
             asked_at: Timestamp::now(),
             plan: None,
+            changes: None,
         };
         let q = question.id;
         b.ask(parts[1], "agent".into(), question, saved()).unwrap();
@@ -1707,7 +1871,9 @@ mod tests {
             // As the previous release left it: no `plan`, and none of the new columns.
             let conn = b.conn.lock().unwrap();
             conn.execute("UPDATE tasks SET question = json_remove(question, '$.plan')", []).unwrap();
-            for column in ["run_when_ready", "parent", "depth", "tree", "split", "waiting_split"] {
+            for column in [
+                "run_when_ready", "parent", "depth", "tree", "split", "waiting_split", "work", "locked",
+            ] {
                 conn.execute(&format!("ALTER TABLE tasks DROP COLUMN {column}"), []).unwrap();
             }
             conn.execute("DROP TABLE trees", []).unwrap();
@@ -1717,5 +1883,242 @@ mod tests {
         b.answer(id, q, "x".into(), HumanResponse::Chose("retry".into())).unwrap();
         b.charge_call(id, 1).unwrap();
         assert_eq!(b.depth(id).unwrap(), Some(0));
+    }
+
+    // ── Project files (contract 0.6.0) ────────────────────────────────────────
+
+    use wyrtloom_core::kanban::Proposal;
+
+    fn list(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|p| p.to_string()).collect()
+    }
+
+    /// A queued card that changes `files` of project "p".
+    fn wanting(b: &SqliteKanbanBoard, files: &[&str]) -> TaskId {
+        let work = Work { project: "p".into(), files: list(files), reads: list(&["docs"]) };
+        let id = b.create(NewTask { work: Some(work), ..new_task("w") }).unwrap();
+        b.request_run(id, "human:x".into(), Some(format!("change {files:?}"))).unwrap();
+        id
+    }
+
+    fn next(b: &SqliteKanbanBoard) -> Option<TaskId> {
+        b.next_run().unwrap().map(|t| t.id)
+    }
+
+    fn blocker(b: &SqliteKanbanBoard, id: TaskId) -> Option<TaskId> {
+        b.get(id).unwrap().waiting_for_files
+    }
+
+    fn propose(b: &SqliteKanbanBoard, id: TaskId) -> Uuid {
+        let question = Question {
+            id: Uuid::new_v4(),
+            reason: "ready".into(),
+            can_retry: true,
+            asked_at: Timestamp::now(),
+            plan: None,
+            changes: Some(Proposal { commit: "c0ffee".repeat(7), result: "did it".into() }),
+        };
+        let qid = question.id;
+        b.ask(id, "agent".into(), question, saved()).unwrap();
+        qid
+    }
+
+    fn with_files(prompts: &[(&str, &[&str], &[&str])]) -> Plan {
+        let part = |(p, files, reads): &(&str, &[&str], &[&str])| Part {
+            title: "T".into(),
+            prompt: p.to_string(),
+            files: list(files),
+            reads: list(reads),
+        };
+        Plan { parts: prompts.iter().map(part).collect(), limits: LIMITS }
+    }
+
+    #[test]
+    fn cards_that_share_a_file_take_turns() {
+        let b = board();
+        let (one, two, other) = (wanting(&b, &["src/a"]), wanting(&b, &["SRC"]), wanting(&b, &["c"]));
+        start(&b, one);
+        assert!(b.get(one).unwrap().holds_files);
+        assert_eq!((blocker(&b, two), blocker(&b, other)), (Some(one), None));
+        assert_eq!(next(&b), Some(other), "a card with other files goes first");
+        // Two workers may both have been offered the card; taking it decides.
+        assert!(matches!(b.claim(two, "late".into()), Err(KanbanError::FilesHeld(id)) if id == one));
+        assert!(b.get(two).unwrap().actor.is_none(), "a refused claim leaves nothing behind");
+
+        // Files stay held until the changes are merged.
+        let q = propose(&b, one);
+        assert_eq!(blocker(&b, two), Some(one));
+        assert!(b.answer(one, q, "x".into(), approve()).is_err(), "only merging accepts changes");
+        b.accept_changes(one, q, "human:x".into()).unwrap();
+        let t = b.get(one).unwrap();
+        assert_eq!((t.state, t.holds_files), (TaskState::Done, false));
+        assert_eq!(t.result.as_deref(), Some("did it"));
+        assert_eq!(next(&b), Some(two));
+        assert!(matches!(b.accept_changes(one, q, "x".into()), Err(KanbanError::QuestionClosed)));
+    }
+
+    #[test]
+    fn projects_do_not_share_files_and_reading_takes_no_lock() {
+        let b = board();
+        let make = |project: &str, files: &[&str]| {
+            let work = Work { project: project.into(), files: list(files), reads: list(&["a"]) };
+            let id = b.create(NewTask { work: Some(work), ..new_task("w") }).unwrap();
+            b.request_run(id, "x".into(), None).unwrap();
+            id
+        };
+        let (writer, elsewhere, reader) = (make("p", &["a"]), make("q", &["a"]), make("p", &[]));
+        for id in [writer, elsewhere, reader] {
+            start(&b, id);
+        }
+        assert!(!b.get(reader).unwrap().holds_files);
+    }
+
+    #[test]
+    fn a_card_that_wants_a_folder_gets_its_turn() {
+        let b = board();
+        let first = wanting(&b, &["src/a"]);
+        start(&b, first);
+        let (folder, later) = (wanting(&b, &["src"]), wanting(&b, &["src/b"]));
+        assert_eq!(blocker(&b, later), Some(folder), "nobody may overtake it");
+        assert_eq!(next(&b), None);
+        b.transition(first, TaskState::Done, "agent".into(), None).unwrap();
+        assert_eq!(next(&b), Some(folder));
+    }
+
+    #[test]
+    fn files_are_free_once_there_is_nothing_to_go_on_with() {
+        type End = fn(&SqliteKanbanBoard, TaskId);
+        let ends: [End; 5] = [
+            // Interrupted, or failed for good.
+            |b, id| {
+                let blocked_by = BlockedBy::Human("x".into());
+                b.block(id, "agent".into(), BlockReason { reason: "no".into(), blocked_by }).unwrap()
+            },
+            |b, id| {
+                let q = propose(b, id);
+                b.answer(id, q, "x".into(), HumanResponse::Stop).unwrap()
+            },
+            |b, id| {
+                let q = propose(b, id);
+                b.answer(id, q, "x".into(), HumanResponse::Chose("skip".into())).unwrap()
+            },
+            |b, id| b.complete(id, "agent".into(), "n".into(), "r".into()).unwrap(),
+            |b, id| {
+                // Running it again starts over, so it queues like any other.
+                propose(b, id);
+                b.request_run(id, "x".into(), None).unwrap();
+                b.cancel(id, "x".into()).unwrap()
+            },
+        ];
+        for end in ends {
+            let b = board();
+            let (one, two) = (wanting(&b, &["a"]), wanting(&b, &["a"]));
+            start(&b, one);
+            end(&b, one);
+            assert!(!b.get(one).unwrap().holds_files);
+            assert_eq!(next(&b), Some(two));
+        }
+    }
+
+    #[test]
+    fn a_card_sent_back_keeps_its_files_and_goes_before_the_queue() {
+        let b = board();
+        let (one, two) = (wanting(&b, &["a"]), wanting(&b, &["a"]));
+        start(&b, one);
+        let q = propose(&b, one);
+        b.answer(one, q, "x".into(), HumanResponse::FreeText("shorter".into())).unwrap();
+        assert_eq!((next(&b), blocker(&b, two)), (Some(one), Some(one)));
+        start(&b, one);
+        assert!(b.get(one).unwrap().holds_files);
+    }
+
+    #[test]
+    fn what_depends_on_a_card_waits_for_its_merge() {
+        let b = board();
+        let one = wanting(&b, &["a"]);
+        start(&b, one);
+        let after = b.create(NewTask { depends_on: vec![one], ..new_task("after") }).unwrap();
+        b.run_when_ready(after, "human:x".into(), None).unwrap();
+        let q = propose(&b, one);
+        assert_eq!(next(&b), None);
+        b.accept_changes(one, q, "x".into()).unwrap();
+        assert_eq!(next(&b), Some(after));
+    }
+
+    #[test]
+    fn parts_use_their_parents_files_and_nobody_elses() {
+        let b = board();
+        let whole = wanting(&b, &["src"]);
+        start(&b, whole);
+        // It asked before the parts existed, and must not hold them up.
+        let outsider = wanting(&b, &["src/a"]);
+        let plan = with_files(&[
+            ("1", &["src/a"], &["docs/x"]),
+            ("2", &["src/a"], &[]),
+            ("3", &["src/b"], &[]),
+            ("4", &[], &[]),
+        ]);
+        let parts = b.delegate(whole, "agent".into(), plan, saved()).unwrap();
+        assert_eq!(b.get(parts[0]).unwrap().work.unwrap().reads, ["docs/x"]);
+        assert!(b.get(parts[3]).unwrap().work.is_none());
+
+        assert_eq!(next(&b), Some(parts[0]));
+        start(&b, parts[0]);
+        assert_eq!(blocker(&b, parts[1]), Some(parts[0]), "parts exclude each other");
+        assert_eq!(next(&b), Some(parts[2]));
+        start(&b, parts[2]);
+        for id in [parts[0], parts[2]] {
+            b.complete(id, "agent".into(), "n".into(), "r".into()).unwrap();
+        }
+        finish(&b, parts[1], "r");
+        finish(&b, parts[3], "r");
+        assert_eq!((next(&b), blocker(&b, outsider)), (Some(whole), Some(whole)));
+        assert!(b.get(whole).unwrap().holds_files);
+    }
+
+    #[test]
+    fn a_part_left_over_from_a_cancelled_split_keeps_its_files_from_its_old_parent() {
+        let b = board();
+        let whole = wanting(&b, &["src"]);
+        start(&b, whole);
+        let part = b
+            .delegate(whole, "agent".into(), with_files(&[("1", &["src/a"], &[])]), saved())
+            .unwrap()[0];
+        start(&b, part);
+        b.cancel(whole, "x".into()).unwrap();
+        b.request_run(whole, "x".into(), None).unwrap();
+        assert_eq!(blocker(&b, whole), Some(part));
+        b.complete(part, "agent".into(), "n".into(), "r".into()).unwrap();
+        assert_eq!(next(&b), Some(whole));
+    }
+
+    #[test]
+    fn parts_cannot_reach_beyond_their_card() {
+        let b = board();
+        let whole = wanting(&b, &["src"]);
+        start(&b, whole);
+        let refused = |id, files: &[&str], reads: &[&str]| {
+            let got = b.delegate(id, "agent".into(), with_files(&[("1", files, reads)]), saved());
+            assert!(matches!(got, Err(KanbanError::PlanRefused(_))), "{files:?} {reads:?}");
+        };
+        refused(whole, &["docs/x"], &[]); // only to be read
+        refused(whole, &["."], &[]);
+        refused(whole, &["src/../x"], &[]);
+        refused(whole, &[], &["secret"]);
+        refused(running(&b, "no project"), &["src"], &[]);
+        assert_eq!(b.get(whole).unwrap().state, TaskState::Running);
+    }
+
+    #[test]
+    fn unusable_files_are_refused_when_the_card_is_made() {
+        let b = board();
+        for files in [&["../x"][..], &[".git/config"], &["/etc"]] {
+            let work = Work { project: "p".into(), files: list(files), reads: vec![] };
+            let got = b.create(NewTask { work: Some(work), ..new_task("w") });
+            assert!(matches!(got, Err(KanbanError::InvalidWork(_))));
+        }
+        let work = Work { project: "p".into(), files: list(&["./src/", "src"]), reads: vec![] };
+        let id = b.create(NewTask { work: Some(work), ..new_task("w") }).unwrap();
+        assert_eq!(b.get(id).unwrap().work.unwrap().files, ["src"]);
     }
 }

@@ -38,6 +38,24 @@ max_parts = 5    # cards in one split
 max_cards = 20   # cards created below one starting card
 max_calls = 30   # LLM calls by that card and everything below it
 
+[worker]
+# Cards that may run at the same time, from 1 to 8. With a local model, each needs
+# its share of memory. Must stay 1 with a provider that can run commands (Hermes).
+parallel = 1
+
+# Git repositories that cards may work on. Each card gets a branch of its own, and
+# approved work goes to the branch wyrtloom/main; yours are never changed. An Admin
+# can do all of this on the dashboard's Projects page. To do it here:
+#   1. uncomment and fill in an entry for each repository
+#   2. [security]: allow_git = true
+#   3. enable wyrtloom-workspace-git below
+# Files on a card are sent to the provider. See docs/git-and-locks.md.
+#
+# [[project]]
+# name = "example"
+# path = "/home/you/example"   # the repository's top folder
+# base = "main"                # the branch that work starts from
+
 # ── Plugins ─────────────────────────────────────────────────────────────────
 # The host loads exactly the plugins enabled here, from those compiled into it.
 # Each entry restates what the plugin is and may do; boot stops if that does not
@@ -47,9 +65,9 @@ max_calls = 30   # LLM calls by that card and everything below it
 
 [[plugin]]
 name         = "plugin-kanban-sqlite"
-version      = "0.5.0"
+version      = "0.6.0"
 class        = "unsafe"
-implements   = [{ contract = "wyrtloom.kanban", version = "0.5.0" }]
+implements   = [{ contract = "wyrtloom.kanban", version = "0.6.0" }]
 capabilities = [{ kind = "file_write", target = "." }]
 
 # Exactly one provider may be enabled. To use Nous instead of Ollama:
@@ -93,6 +111,14 @@ implements   = [{ contract = "wyrtloom.provider", version = "0.1.0" }]
 capabilities = [{ kind = "network", target = "localhost" }, { kind = "shell" }]
 
 [[plugin]]
+enabled      = false
+name         = "wyrtloom-workspace-git"
+version      = "0.1.0"
+class        = "unsafe"
+implements   = [{ contract = "wyrtloom.workspace", version = "0.1.0" }]
+capabilities = [{ kind = "git" }]
+
+[[plugin]]
 name         = "plugin-logger-sqlite"
 version      = "0.1.0"
 class        = "unsafe"
@@ -122,9 +148,9 @@ implements = [{ contract = "wyrtloom.bus", version = "0.1.0" }]
 # without it. See docs/runtime.md for how to create the first user.
 [[plugin]]
 name         = "wyrtloom-dashboard-api"
-version      = "0.1.0"
+version      = "0.2.0"
 class        = "unsafe"
-implements   = [{ contract = "wyrtloom.frontend", version = "0.1.0" }]
+implements   = [{ contract = "wyrtloom.frontend", version = "0.2.0" }]
 capabilities = [
     { kind = "file_write", target = "." },
     { kind = "network", target = "127.0.0.1" },

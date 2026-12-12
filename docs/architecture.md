@@ -205,6 +205,7 @@ repository**. The in-tree `crates/` mirror the default v0.1 implementations.
 | `wyrtloom.bus` | `bus::MessageBus` | `plugin-bus-tokio` (in-process Tokio channels) |
 | `wyrtloom.escalation` | `escalation::HumanEscalation` | `plugin-escalation-cli` |
 | `wyrtloom.frontend` | `frontend::Frontend` | `wyrtloom-dashboard-api` ([runtime.md](runtime.md)) |
+| `wyrtloom.workspace` | `workspace::Workspace` | `wyrtloom-workspace-git` ([git-and-locks.md](git-and-locks.md)) |
 | *(core, not a plugin)* | `security::SecurityModule` / `SecurityPolicy` | — |
 | *(core, not a plugin)* | `plugin::PluginManifest` / `PluginRegistry` / `Capability` | — |
 | *(core, not a plugin)* | `canon::CanonicalEncoder` | — |

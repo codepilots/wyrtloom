@@ -10,7 +10,7 @@ use wyrtloom_core::kanban::Limits;
 use wyrtloom_core::pipeline::{Delegation, EscalationMode, Pipeline, PipelineOutcome};
 use wyrtloom_core::profile::TaskProfile;
 use wyrtloom_core::sandbox::{ResourceLimits, SafeModule};
-use wyrtloom_core::worker::Worker;
+use wyrtloom_core::worker::{self, Worker};
 
 const USAGE: &str = "usage: wyrtloom [serve]
   (no argument)  boot, run one example task and exit
@@ -59,7 +59,9 @@ fn main() -> anyhow::Result<()> {
 
     match mode {
         Mode::Demo => demo(plugins, profile),
-        Mode::Serve => serve(plugins, profile, wiring, delegation(&cfg.delegation)),
+        Mode::Serve => {
+            serve(plugins, profile, wiring, delegation(&cfg.delegation), cfg.worker.parallel)
+        }
     }
 }
 
@@ -90,6 +92,7 @@ fn serve(
     mut profile: TaskProfile,
     wiring: Wiring,
     delegation: Option<Delegation>,
+    parallel: u32,
 ) -> anyhow::Result<()> {
     match delegation {
         None => println!("[boot] agents may not split their cards"),
@@ -104,34 +107,43 @@ fn serve(
     let core = CoreHandles {
         board: plugins.kanban.clone(),
         calls: Arc::new(ReadOnlyLog::new(plugins.logger.clone())),
+        workspace: plugins.workspace.clone(),
         config_path: wiring.config_path,
     };
-    let worker = Worker {
+    if let Some(workspace) = &plugins.workspace {
+        let projects = workspace.projects();
+        println!("[boot] projects: {}", if projects.is_empty() { "none yet".into() } else { projects.join(", ") });
+    }
+    let worker = |n| Worker {
         pipeline: Pipeline {
-            kanban: plugins.kanban,
-            provider: plugins.provider,
-            logger: plugins.logger,
+            kanban: plugins.kanban.clone(),
+            provider: plugins.provider.clone(),
+            logger: plugins.logger.clone(),
             escalation: if wiring.interactive {
-                EscalationMode::Ask(plugins.escalation)
+                EscalationMode::Ask(plugins.escalation.clone())
             } else {
                 // Waiting here would hold up every other task.
                 EscalationMode::Save
             },
-            profile,
+            profile: profile.clone(),
             // Distinct from the demo's id, so recovery never touches its tasks.
-            agent_id: "agent:wyrtloom-worker".into(),
+            agent_id: worker::agent_id("agent:wyrtloom-worker", n),
             delegation,
+            workspace: plugins.workspace.clone(),
         },
         poll: Duration::from_millis(500),
     };
-    let interrupted = worker.recover().map_err(|e| anyhow::anyhow!("recovering tasks: {e}"))?;
+    let interrupted = worker(1).recover().map_err(|e| anyhow::anyhow!("recovering tasks: {e}"))?;
     if interrupted > 0 {
         println!("[worker] {interrupted} interrupted task(s) marked blocked");
     }
 
     let (tx, rx) = mpsc::channel();
-    supervise("worker", tx.clone(), move || worker.run().to_string());
-    println!("[worker] waiting for requested tasks");
+    for n in 1..=parallel {
+        let worker = worker(n);
+        supervise("worker", tx.clone(), move || worker.run().to_string());
+    }
+    println!("[worker] waiting for requested tasks, {parallel} at a time");
     match plugins.frontend {
         Some(frontend) => supervise("frontend", tx, move || match frontend.serve(core) {
             Ok(()) => "it returned".into(),
@@ -197,6 +209,7 @@ fn demo(plugins: Plugins, profile: TaskProfile) -> anyhow::Result<()> {
         profile,
         agent_id:   "agent:wyrtloom-v01".into(),
         delegation: None,
+        workspace: None,
     };
 
     let prompt = r#"What is 2 + 2? Answer with {"status":"done","result":"4"}"#;

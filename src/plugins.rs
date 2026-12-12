@@ -12,7 +12,7 @@ use plugin_kanban_sqlite::SqliteKanbanBoard;
 use plugin_logger_sqlite::SqliteCallLogger;
 use plugin_provider_ollama::OllamaProvider;
 use plugin_sandbox_wasmtime::WasmtimeSandbox;
-use wyrtloom_config::{Config, PluginEntry, ProviderSection, Settings};
+use wyrtloom_config::{Config, PluginEntry, Project, ProviderSection, Settings};
 use wyrtloom_core::bootstrap::{BootstrappedSystem, Bootstrapper};
 use wyrtloom_core::escalation::HumanEscalation;
 use wyrtloom_core::frontend::Frontend;
@@ -24,9 +24,11 @@ use wyrtloom_core::sandbox::SandboxRuntime;
 use wyrtloom_core::security::{SecurityModule, SecurityPolicy};
 use wyrtloom_core::storage::validate_db_path;
 use wyrtloom_core::types::SemVer;
+use wyrtloom_core::workspace::Workspace;
 use wyrtloom_dashboard_api::server::{Dashboard, Settings as DashboardSettings};
 use wyrtloom_provider_hermes::HermesProvider;
 use wyrtloom_provider_nous::NousProvider;
+use wyrtloom_workspace_git::GitWorkspace;
 
 /// What this process was started to do.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,6 +46,8 @@ pub struct Wiring {
     /// SQLite file for the call log; `None` keeps it in memory.
     pub logger_db: Option<String>,
     pub provider: ProviderSection,
+    /// Repositories that cards may work on.
+    pub projects: Vec<Project>,
     /// Ask a human on the terminal when an agent blocks.
     pub interactive: bool,
     pub mode: Mode,
@@ -59,6 +63,7 @@ impl Wiring {
             kanban_db: cfg.storage.kanban_db.clone().or_else(|| env("WYRTLOOM_KANBAN_DB")),
             logger_db: cfg.storage.logger_db.clone().or_else(|| env("WYRTLOOM_LOGGER_DB")),
             provider: cfg.provider.clone(),
+            projects: cfg.projects.clone(),
             interactive: std::env::var_os("WYRTLOOM_INTERACTIVE").is_some(),
             mode,
             config_path,
@@ -73,6 +78,8 @@ pub struct Plugins {
     pub logger: Arc<dyn CallLogger>,
     pub sandbox: Arc<dyn SandboxRuntime>,
     pub escalation: Arc<dyn HumanEscalation>,
+    /// Present when serving with the plugin enabled, even if there are no projects yet.
+    pub workspace: Option<Arc<dyn Workspace>>,
     /// Present when serving with a frontend enabled.
     pub frontend: Option<Arc<dyn Frontend>>,
     /// Held while serving: one worker per board, and one writer of the frontend's
@@ -88,6 +95,7 @@ enum Construct {
     Sandbox(fn(&Wiring) -> Result<Arc<dyn SandboxRuntime>>),
     Escalation(fn(&Wiring) -> Result<Arc<dyn HumanEscalation>>),
     Frontend(fn(&Settings) -> Result<Arc<dyn Frontend>>),
+    Workspace(fn(&Wiring) -> Result<Arc<dyn Workspace>>),
     /// Verified but not constructed: nothing in this host consumes a bus yet.
     Bus,
 }
@@ -101,6 +109,7 @@ impl Construct {
             Construct::Sandbox(_) => "wyrtloom.sandbox",
             Construct::Escalation(_) => "wyrtloom.escalation",
             Construct::Frontend(_) => "wyrtloom.frontend",
+            Construct::Workspace(_) => "wyrtloom.workspace",
             Construct::Bus => "wyrtloom.bus",
         }
     }
@@ -122,7 +131,7 @@ struct Builtin {
 static CATALOG: &[Builtin] = &[
     Builtin {
         name: "plugin-kanban-sqlite",
-        version: (0, 5, 0),
+        version: (0, 6, 0),
         class: PluginClass::Unsafe,
         has_settings: false,
         needs: |w, _| db_needs(&w.kanban_db),
@@ -210,7 +219,7 @@ static CATALOG: &[Builtin] = &[
     },
     Builtin {
         name: "wyrtloom-dashboard-api",
-        version: (0, 1, 0),
+        version: (0, 2, 0),
         class: PluginClass::Unsafe,
         has_settings: true,
         needs: |w, settings| {
@@ -227,6 +236,18 @@ static CATALOG: &[Builtin] = &[
         },
         construct: Construct::Frontend(|settings| {
             Ok(Arc::new(Dashboard::open(DashboardSettings::from_config(settings)?)?))
+        }),
+    },
+    Builtin {
+        name: "wyrtloom-workspace-git",
+        version: (0, 1, 0),
+        class: PluginClass::Unsafe,
+        has_settings: false,
+        // It runs the `git` program on the repositories in [[project]], and writes
+        // nowhere else.
+        needs: |_, _| Ok(vec![Capability::Git]),
+        construct: Construct::Workspace(|w| {
+            Ok(Arc::new(GitWorkspace::open(&w.projects).map_err(|e| anyhow!(e))?))
         }),
     },
     Builtin {
@@ -320,6 +341,24 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
     let sandbox = constructor!(Sandbox, "wyrtloom.sandbox");
     let escalation = constructor!(Escalation, "wyrtloom.escalation");
 
+    let workspace = selected.iter().find_map(|b| match &b.construct {
+        Construct::Workspace(f) => Some((b.name, f)),
+        _ => None,
+    });
+    ensure!(
+        workspace.is_some() || cfg.projects.is_empty(),
+        "[[project]] entries need an enabled [[plugin]] that provides wyrtloom.workspace"
+    );
+    // Locks and branches cannot hold an agent that has a terminal of its own.
+    let runs_commands = selected.iter().any(|b| {
+        matches!(b.construct, Construct::Provider(_))
+            && (b.needs)(wiring, &Settings::new()).is_ok_and(|n| n.contains(&Capability::Shell))
+    });
+    ensure!(
+        !runs_commands || cfg.worker.parallel == 1,
+        "[worker] parallel must be 1 with a provider that can run commands"
+    );
+
     let sys = bootstrapper
         .run_with(SecurityModule::with_policy(cfg.security_policy()))
         .map_err(|e| anyhow!("{e}"))?;
@@ -339,6 +378,10 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
         logger: start(logger, wiring)?,
         sandbox: start(sandbox, wiring)?,
         escalation: start(escalation, wiring)?,
+        workspace: workspace
+            .filter(|_| serving)
+            .map(|w| start(w, wiring))
+            .transpose()?,
         frontend: frontend
             .filter(|_| serving)
             .map(|(name, open, settings)| {
@@ -446,6 +489,7 @@ mod tests {
             kanban_db: None,
             logger_db: None,
             provider: cfg.provider.clone(),
+            projects: cfg.projects.clone(),
             interactive: false,
             mode: Mode::Demo,
             config_path: "wyrtloom.toml".into(),
@@ -534,8 +578,8 @@ mod tests {
 
     #[test]
     fn misdescribing_a_plugin_is_refused() {
-        let version = edited("version      = \"0.5.0\"", "version = \"0.4.0\"");
-        assert_refused(&version, &in_memory(&version), "version must be 0.5.0");
+        let version = edited("version      = \"0.6.0\"", "version = \"0.4.0\"");
+        assert_refused(&version, &in_memory(&version), "version must be 0.6.0");
 
         // "safe" skips the capability gate, so this is the lie that matters.
         let class = edited(
@@ -665,6 +709,31 @@ mod tests {
             .replace("\"localhost\"", "\"evil.example\"");
         let cfg = config(&toml);
         assert_refused(&cfg, &in_memory(&cfg), "only sent to loopback");
+    }
+
+    #[test]
+    fn an_agent_with_a_terminal_runs_one_card_at_a_time() {
+        let cfg = config(&switched_to_hermes().replace("parallel = 1", "parallel = 2"));
+        assert_refused(&cfg, &in_memory(&cfg), "parallel must be 1");
+    }
+
+    #[test]
+    fn projects_need_the_git_plugin_and_permission() {
+        let project = |toml: &str| {
+            format!("{toml}\n[[project]]\nname = \"p\"\npath = \"/nowhere/at/all\"\n")
+        };
+        let off = "enabled      = false\nname         = \"wyrtloom-workspace-git\"";
+        assert!(SHIPPED.contains(off));
+        let on = SHIPPED.replace(off, "name         = \"wyrtloom-workspace-git\"");
+        let cfg = config(&project(SHIPPED));
+        assert_refused(&cfg, &in_memory(&cfg), "wyrtloom.workspace");
+        let cfg = config(&project(&on));
+        assert_refused(&cfg, &in_memory(&cfg), "capability denied: Git");
+        // Allowed, it is opened only for serving: the demo works on no files.
+        let allowed = on.replace("allow_git   = false", "allow_git   = true");
+        let cfg = config(&project(&allowed));
+        let (_, plugins) = boot(&cfg, &in_memory(&cfg)).unwrap();
+        assert!(plugins.workspace.is_none());
     }
 
     #[test]

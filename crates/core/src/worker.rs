@@ -2,13 +2,15 @@
 
 use crate::kanban::{BlockReason, BlockedBy, KanbanError, TaskQuery, TaskState};
 use crate::pipeline::{Pipeline, PipelineOutcome};
+use crate::types::ActorId;
 use std::time::Duration;
 
 /// Board failures in a row before [`Worker::run`] gives up. A single one may
 /// only be another process holding the database briefly.
 const MAX_CONSECUTIVE_FAILURES: u32 = 10;
 
-/// Runs requested tasks one at a time. Use one worker per board: see
+/// Runs requested tasks one at a time. Several may share a board if each has an
+/// agent id of its own, from [`agent_id`], and all belong to one process: see
 /// [`recover`](Self::recover).
 pub struct Worker {
     pub pipeline: Pipeline,
@@ -16,8 +18,26 @@ pub struct Worker {
     pub poll: Duration,
 }
 
+/// The agent id of worker `n`, counted from 1, of the family `base`.
+pub fn agent_id(base: &str, n: u32) -> ActorId {
+    if n == 1 { base.into() } else { format!("{base}-{n}") }
+}
+
+/// Whether `actor` is any worker of the family `base`, however many there were.
+fn in_family(base: &str, actor: &str) -> bool {
+    match actor.strip_prefix(base) {
+        Some("") => true,
+        Some(rest) => rest
+            .strip_prefix('-')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+        None => false,
+    }
+}
+
 impl Worker {
-    /// Block the tasks an earlier worker with this agent id left `Running`, and
+    /// Call this on the first worker, before any of them starts.
+    ///
+    /// Block the tasks that earlier workers of this family left `Running`, and
     /// return how many there were. They are not run again: whatever interrupted
     /// them might happen again, and their LLM call may already have been billed.
     /// Tasks it had claimed but not started go back to `Backlog`.
@@ -31,7 +51,7 @@ impl Worker {
             board.list(&TaskQuery { states: Some(vec![TaskState::Running]), ..Default::default() })?;
         let mut recovered = 0;
         for task in running {
-            if task.history.last().is_some_and(|change| change.actor == *agent) {
+            if task.history.last().is_some_and(|change| in_family(agent, &change.actor)) {
                 board.block(
                     task.id,
                     agent.clone(),
@@ -46,10 +66,12 @@ impl Worker {
         // Claimed but never started: the claim would hide it from `next_run` for ever.
         let ready = TaskQuery {
             states: Some(vec![TaskState::Ready]),
-            actor: Some(agent.clone()),
             ..Default::default()
         };
         for task in board.list(&ready)? {
+            if !task.actor.as_deref().is_some_and(|actor| in_family(agent, actor)) {
+                continue;
+            }
             let reason = "interrupted: the runtime stopped before this task started".to_string();
             board.transition(task.id, TaskState::Backlog, agent.clone(), Some(reason))?;
             recovered += 1;

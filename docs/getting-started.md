@@ -110,7 +110,7 @@ export PATH="/home/autumn/.hermes/profiles/coder/home/.rustup/toolchains/stable-
 ```
 
 The workspace needs these repos checked out beside it: `wyrtloom-config`, `wyrtloom-provider-nous`,
-`wyrtloom-provider-hermes`, `wyrtloom-dashboard-api`, `wyrtloom-store-sqlite`, `wyrtloom-users` and `wyrtloom-clientauth-tofu`.
+`wyrtloom-provider-hermes`, `wyrtloom-workspace-git`, `wyrtloom-dashboard-api`, `wyrtloom-store-sqlite`, `wyrtloom-users` and `wyrtloom-clientauth-tofu`.
 Then build and test from the `wyrtloom` repo root:
 
 ```sh

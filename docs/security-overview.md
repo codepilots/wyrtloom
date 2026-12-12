@@ -23,6 +23,7 @@ Per-repo security models:
 - Web SPA client — [`wyrtloom-dashboard-web`](https://github.com/codepilots/wyrtloom-dashboard-web/blob/main/SECURITY.md).
 - LLM provider — [`wyrtloom-provider-nous`](https://github.com/codepilots/wyrtloom-provider-nous/blob/main/SECURITY.md).
 - Agent as provider (runs commands) — [`wyrtloom-provider-hermes`](https://github.com/codepilots/wyrtloom-provider-hermes/blob/main/SECURITY.md).
+- Agents' file changes on Git branches — [`wyrtloom-workspace-git`](https://github.com/codepilots/wyrtloom-workspace-git/blob/main/SECURITY.md).
 
 ---
 

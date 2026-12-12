@@ -155,8 +155,8 @@ parents and children, and shows progress on the parent.
 
 ## Not included
 
-Cards still run one at a time: this splits work up and does not speed it up. Running them together
-needs the locks and Git branches of Appendix C first, or two agents could edit the same file. The
+Parts run together only if `[worker] parallel` allows it; see [git-and-locks.md](git-and-locks.md), which
+also covers parts that change files. The
 orchestrator that revives stalled cards, and a choice of model or profile per card, are also left out.
 
 ## Tests

@@ -563,6 +563,7 @@ mod tests {
                 title: "ship it".into(),
                 actor: "human:owner".into(),
                 depends_on: vec![],
+                work: None,
             })
             .unwrap();
         board.transition(id, TaskState::Todo, "human:owner".into(), None).unwrap();
@@ -620,6 +621,7 @@ mod tests {
                 title: "t".into(),
                 actor: "h".into(),
                 depends_on: vec![],
+                work: None,
             })
             .unwrap();
         // Backlog→Todo is a legal transition we can gate.
@@ -646,6 +648,7 @@ mod tests {
                 title: "t".into(),
                 actor: "h".into(),
                 depends_on: vec![],
+                work: None,
             })
             .unwrap();
         // Token says Todo→Ready, but the board is still in Backlog.

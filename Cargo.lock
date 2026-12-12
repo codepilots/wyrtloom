@@ -3855,6 +3855,7 @@ dependencies = [
  "plugin-sandbox-wasmtime",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "url",
  "uuid",
@@ -3864,6 +3865,7 @@ dependencies = [
  "wyrtloom-dashboard-api",
  "wyrtloom-provider-hermes",
  "wyrtloom-provider-nous",
+ "wyrtloom-workspace-git",
 ]
 
 [[package]]
@@ -3889,6 +3891,7 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "toml",
+ "toml_edit",
  "wyrtloom-core",
 ]
 
@@ -3971,6 +3974,14 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+ "wyrtloom-core",
+]
+
+[[package]]
+name = "wyrtloom-workspace-git"
+version = "0.1.0"
+dependencies = [
+ "uuid",
  "wyrtloom-core",
 ]
 

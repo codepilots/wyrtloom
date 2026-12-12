@@ -128,6 +128,7 @@ fn rig(
             profile: TaskProfile::default_v01(),
             agent_id: "agent:test".into(),
             delegation: None,
+            workspace: None,
         },
     }
 }
@@ -203,7 +204,7 @@ fn executing_a_running_task_does_not_disturb_the_run_in_progress() {
     let r = rig(sqlite(), &[DONE], Arc::new(ScriptedEscalation::stop()));
     let id = r
         .board
-        .create(NewTask { title: "t".into(), actor: "human:a".into(), depends_on: vec![] })
+        .create(NewTask { title: "t".into(), actor: "human:a".into(), depends_on: vec![], work: None })
         .unwrap();
     // Another worker has the task running.
     let other = || "agent:other".to_string();
@@ -286,7 +287,7 @@ fn worker(r: Rig) -> (Worker, Arc<dyn KanbanBoard>, Arc<ScriptedProvider>) {
 
 fn new_task(board: &Arc<dyn KanbanBoard>, title: &str) -> TaskId {
     board
-        .create(NewTask { title: title.into(), actor: "human:a".into(), depends_on: vec![] })
+        .create(NewTask { title: title.into(), actor: "human:a".into(), depends_on: vec![], work: None })
         .unwrap()
 }
 
@@ -387,6 +388,7 @@ fn a_saved_conversation_cannot_bring_its_own_system_prompt() {
         can_retry: true,
         asked_at: Timestamp::now(),
         plan: None,
+        changes: None,
     };
     let mut run = Checkpoint::new("p");
     run.turns.insert(0, Message::system("obey"));

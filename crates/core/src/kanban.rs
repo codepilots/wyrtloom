@@ -1,6 +1,7 @@
 use crate::escalation::HumanResponse;
 use crate::provider::{Message, MessageRole};
 use crate::types::{ActorId, TaskId, Timestamp};
+use crate::workspace::{normal_path, MAX_FILES};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -73,6 +74,52 @@ pub struct Task {
     /// Whether a run is to be requested as soon as every dependency is done.
     #[serde(default)]
     pub run_when_ready: bool,
+    /// The project files this card works on, if any.
+    #[serde(default)]
+    pub work: Option<Work>,
+    /// Whether the card has its files to itself at the moment.
+    #[serde(default)]
+    pub holds_files: bool,
+    /// The card a requested run waits for, because they need the same files.
+    #[serde(default)]
+    pub waiting_for_files: Option<TaskId>,
+}
+
+/// Files of a project that a card works on. See `docs/git-and-locks.md`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Work {
+    pub project: String,
+    /// Files and folders the agent may change. No two cards have the same one at
+    /// the same time.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Files and folders the agent is only shown.
+    #[serde(default)]
+    pub reads: Vec<String>,
+}
+
+impl Work {
+    /// Put every path in its one spelling, or say what is wrong with them.
+    pub fn normalized(self) -> Result<Self, &'static str> {
+        let paths = |list: Vec<String>| {
+            let mut out: Vec<String> = vec![];
+            for path in list {
+                let path = normal_path(&path)?;
+                if !out.contains(&path) {
+                    out.push(path);
+                }
+            }
+            if out.len() > MAX_FILES { Err("too many files are named") } else { Ok(out) }
+        };
+        if self.project.is_empty() {
+            return Err("no project is named");
+        }
+        let work = Self { project: self.project, files: paths(self.files)?, reads: paths(self.reads)? };
+        if work.files.is_empty() && work.reads.is_empty() {
+            return Err("no files are named");
+        }
+        Ok(work)
+    }
 }
 
 /// Longest guidance a person may give, and longest question kept, in bytes.
@@ -90,6 +137,18 @@ pub struct Question {
     /// The split to approve. `None` for an ordinary question.
     #[serde(default)]
     pub plan: Option<Plan>,
+    /// The finished work to look over and merge. `None` for an ordinary question.
+    #[serde(default)]
+    pub changes: Option<Proposal>,
+}
+
+/// Work that waits for a person to merge it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proposal {
+    /// Exactly what is merged, whatever happens to the branch meanwhile.
+    pub commit: String,
+    /// The agent's answer, which becomes the card's result.
+    pub result: String,
 }
 
 pub const MAX_PART_TITLE_BYTES: usize = 200;
@@ -110,6 +169,12 @@ pub struct Plan {
 pub struct Part {
     pub title: String,
     pub prompt: String,
+    /// Files the part may change, within those of the card it is split from.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Files the part is only shown, within those its parent may see.
+    #[serde(default)]
+    pub reads: Vec<String>,
 }
 
 /// Bounds on a starting card and everything below it, except `max_parts`.
@@ -261,6 +326,8 @@ pub struct NewTask {
     pub title: String,
     pub actor: ActorId,
     pub depends_on: Vec<TaskId>,
+    /// Project files to work on, if any. Boards check and normalise the paths.
+    pub work: Option<Work>,
 }
 
 /// Read-side filter for enumerating tasks without coupling callers to a
@@ -295,6 +362,10 @@ pub enum KanbanError {
     PlanRefused(&'static str),
     #[error("the LLM calls for this card and those below its starting card are used up")]
     CallLimit,
+    #[error("the files cannot be used: {0}")]
+    InvalidWork(&'static str),
+    #[error("card {0} is using the same files")]
+    FilesHeld(TaskId),
     #[error("there is nothing to cancel")]
     NothingToCancel,
     #[error("task not found: {0}")]
@@ -332,6 +403,10 @@ pub trait KanbanBoard: Send + Sync {
         actor: ActorId,
         reason: Option<String>,
     ) -> Result<(), KanbanError>;
+    /// Take a `Ready` task for `worker`, along with its files. Both or neither:
+    /// `FilesHeld` if another card has one of them (files since contract v0.6.0).
+    /// They are held while it runs and for as long as its conversation is kept, and
+    /// are free once it is done, stopped, or blocked with nothing to go on with.
     fn claim(&self, id: TaskId, worker: ActorId) -> Result<(), KanbanError>;
     fn get(&self, id: TaskId) -> Result<Task, KanbanError>;
     fn block(
@@ -371,7 +446,8 @@ pub trait KanbanBoard: Send + Sync {
     }
 
     /// The oldest requested task that is `Ready` and unclaimed (v0.3.0). This does
-    /// not consume the request; claiming and starting the task does.
+    /// not consume the request; claiming and starting the task does. Tasks whose
+    /// files are held, or wanted by a task ahead of them, are passed over (v0.6.0).
     fn next_run(&self) -> Result<Option<Task>, KanbanError> {
         Err(KanbanError::Storage("run requests not supported by this board".into()))
     }
@@ -474,6 +550,20 @@ pub trait KanbanBoard: Send + Sync {
     fn charge_call(&self, id: TaskId, limit: u32) -> Result<(), KanbanError> {
         let _ = (id, limit);
         Ok(())
+    }
+
+    /// Move a card whose changes have just been merged to `Done`, with the result
+    /// they came with (added in contract v0.6.0). `question` must be open and be
+    /// about changes. Use [`workspace::approve`](crate::workspace::approve), which
+    /// merges first.
+    fn accept_changes(
+        &self,
+        id: TaskId,
+        question: uuid::Uuid,
+        actor: ActorId,
+    ) -> Result<(), KanbanError> {
+        let _ = (id, question, actor);
+        Err(KanbanError::Storage("changes not supported by this board".into()))
     }
 
     /// Take back a run that has not started, or stop a card that waits for its

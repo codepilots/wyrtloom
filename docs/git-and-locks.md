@@ -1,6 +1,6 @@
 # Git branches and file locks
 
-**Status: approved, being built** (2026-12-12). Follows Appendix C of the `Specification`: artifact-level
+**Status: built** (2026-12-12). Follows Appendix C of the `Specification`: artifact-level
 locks, and a Git branch per agent. Running cards in parallel depends on it.
 
 A card can be given a project and the files it may change. Its work goes on a Git branch of its own,
@@ -8,7 +8,7 @@ no other card can change those files in the meantime, and a person merges the re
 
 ## Where we start from
 
-- **Agents do not edit files today.** They return text. The one exception is Hermes, through its own
+- **Agents did not edit files before this.** They returned text. The one exception is Hermes, through its own
   terminal, which Wyrtloom does not control.
 - The Hermes API has no field for the folder a run works in (checked in `2e0157dd93`). Wyrtloom
   therefore cannot tie a Hermes run to a branch.
@@ -45,33 +45,39 @@ So this is also the feature that lets agents change files at all.
 
    `find` must occur exactly once. A change that does not apply, or is outside `files`, is a failed
    attempt, like any unusable reply.
-5. The host commits to the card's branch. The card is `Done`, "waiting to be merged", and shows the diff.
+5. The host commits to the card's branch. The card is `Blocked` with a question that names the
+   commit, and shows the diff. So `Done` always means merged.
 6. An Operator chooses:
 
    | Choice | Effect |
    |---|---|
-   | Merge | Merged into `wyrtloom/main`, locks released |
-   | Discard | Locks released. The branch is kept until the card is archived |
-   | Run again, with guidance | The agent changes its own branch further. Locks stay |
+   | Merge | Merged into `wyrtloom/main`, the card is `Done`, locks released, the card's branch removed |
+   | Discard | The card is stopped and its locks released. The branch stays until you delete it or run the card again |
+   | Send back, with guidance | The agent goes on from its own changes. Locks stay |
 
 A card without a project works as it does now, and takes no locks.
 
 ### Dependencies
 
-A card that depends on one with a project waits until that one is **merged**, not just done. It would
-otherwise start without the work it depends on. Discarding leaves it waiting, and the card says so.
+A card that depends on one with a project waits until that one is **merged**, since only then is it
+`Done`. It would otherwise start without that work. Discarding leaves it waiting. Skipping the card
+marks it done without its changes.
 
 ### Splitting a card
 
 - A part names its own `files`, which must lie within its parent's. The approval shows them.
 - Parts start from the parent's branch and are merged into it as they finish, without asking again.
   The parent stays locked against everyone else, and a person merges the whole once.
+- A part without files changes none and answers in text. The approval says so.
 - Parts with separate files may run together. Parts that share a file run one after the other.
 
 ### Keeping up with your branch
 
 Before a card starts, new commits on the project's `base` are merged into `wyrtloom/main`. If they
 conflict, cards of that project stop with a message until a person resolves it in Git.
+
+A branch that is checked out somewhere is never moved, as every file there would then look changed. To
+try out `wyrtloom/main`, use `git switch --detach wyrtloom/main`.
 
 ## Lock rules
 
@@ -81,7 +87,10 @@ conflict, cards of that project stop with a message until a person resolves it i
 - A waiting card also holds back later cards that want the same files. One that needs a whole folder
   would otherwise never get its turn.
 - Locks are taken in the transaction that claims the card, so two workers cannot both get them.
-- A blocked card keeps its locks, because its work is unfinished. Stopping it discards the work.
+- A card with an open question, or waiting for its parts, keeps its locks, as it can go on. One that was
+  stopped, failed or interrupted gives them up: running it again starts over from `wyrtloom/main`.
+- Parts queue only among themselves. A card outside waits for their parent, so waiting for that card
+  in turn would never end.
 - Reading takes no lock. All contents come from one commit, so a card never sees half a change.
 
 ## Configuration
@@ -98,14 +107,17 @@ to a card, and 64 KiB taken back.
 
 ## Contract changes
 
-- **`wyrtloom.kanban` 0.6.0:** `Task` gains `project`, `files`, `reads`, `commit`, `merged` and
-  `waiting_for_files`. `next_run` skips cards whose files are held, and `claim` takes the locks.
-  `merged` and `discard` release them.
+- **`wyrtloom.kanban` 0.6.0:** `Task` and `NewTask` gain `work` (project, files, reads), and `Task`
+  also `holds_files` and `waiting_for_files`. `Question` gains `changes` (commit, result), and a part of
+  a plan `files` and `reads`. `next_run` passes over cards whose files are held, `claim` takes the
+  locks, and the new `accept_changes` marks a merged card done.
+- **`wyrtloom.frontend` 0.2.0:** the handles include the workspace.
 - **`wyrtloom.workspace` 0.1.0, new:** `open` a branch, `read` files, `commit` changes, `diff`,
   `merge`. The first implementation is `wyrtloom-workspace-git`, in a repository of its own like the
   other plugins. It runs the `git` program.
-- **HTTP:** `POST /api/tasks` takes the new fields; `GET /api/tasks/:id/diff`, `POST …/merge` and
-  `POST …/discard` are new. Merging and discarding need Operator.
+- **HTTP:** `POST /api/tasks` takes `work`; `GET /api/projects`, `GET /api/tasks/:id/changes` and
+  `POST /api/tasks/:id/merge` are new. Sending back and discarding are answers like any other.
+  Merging and answering need Operator.
 
 ### Crashes
 
@@ -123,7 +135,8 @@ merged only records it. Branches move only if they are still where the host last
 | A symlink or submodule leads elsewhere | Neither is followed, read or written |
 | A file name is taken for a Git option | Names are passed after `--` or on standard input, never through a shell |
 | File contents give the agent orders | Sent as labelled data. **This lowers the risk and does not remove it** |
-| Harmful code is merged | A person sees the full diff, with invisible characters marked. Nothing is run |
+| Harmful code is merged | A person sees the full diff, with invisible characters marked, and is told if it was cut (over 512 KiB). Nothing is run |
+| A `.gitattributes` file hides changes from the diff | Attributes of the project are not applied, and every file is shown as text |
 | The branch changes between reading and merging | The merge names the commit that was shown |
 | Someone adds a project to read other code | Only through `wyrtloom.toml`, which dashboard admins can edit; applies at the next start |
 
@@ -135,15 +148,30 @@ merged only records it. Branches move only if they are still where the host last
 - **Locks do not bind a Hermes terminal.** Hermes can take part by replying with changes, but what it
   does with its own tools goes around branches and locks.
 - **Large files do not fit.** Small local models with a 4096-token context cope only with short ones.
+- **Small models split badly.** In our trial `llama3.2:3b` edited files well, but left the files out of
+  its parts and then gave an unusable answer. A split with files has only worked in automated tests.
+- Merge drivers set up in your own Git configuration do apply.
 - Unmerged cards hold up others that need the same files. That is the price of not having conflicts.
 
-## Build order
+## Managing projects
 
-1. Board and core: fields, locks, waiting, dependencies.
-2. The Git plugin, and the pipeline that sends files and commits replies.
-3. Dashboard: choose project and files, see the diff, merge, discard.
-4. Several workers at once: `[worker] parallel = 1` by default. Recovery after a crash must then tell
-   workers apart. With Hermes tools enabled it stays at 1.
+An Admin adds, edits and removes projects on the dashboard's Projects page. Changes are checked against
+the repository, apply at once, and are saved to `wyrtloom.toml` with its comments kept.
+
+- **Turning projects on needs a restart**, because capabilities are granted at boot.
+- A project cannot be edited or removed while a card has work under way on it.
+- Names are fixed, as cards refer to them. Removing a project leaves its repository and branches alone.
+- One repository cannot be two projects: locks go by project and would not hold between them.
+- If a project's folder is moved or deleted, the host does not start and says which one. Correct it in
+  `wyrtloom.toml`.
+
+## Running cards together
+
+`[worker] parallel` sets how many cards run at once, 1 by default and 8 at most. Each worker has an
+agent id of its own, and recovery after a crash covers all of them, also those no longer configured.
+With a provider that can run commands, such as Hermes, the host refuses to start unless it is 1.
+
+## Tests
 
 Tests that matter most: overlapping cards never run together; a waiting folder gets its turn; a crash
 at every step leaves board and branches consistent; no reply can change a file outside its list, or

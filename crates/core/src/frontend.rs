@@ -7,6 +7,7 @@
 
 use crate::kanban::KanbanBoard;
 use crate::logger::{CallLog, CallLogger, LogError};
+use crate::workspace::Workspace;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -36,6 +37,8 @@ impl CallHistory for ReadOnlyLog {
 pub struct CoreHandles {
     pub board: Arc<dyn KanbanBoard>,
     pub calls: Arc<dyn CallHistory>,
+    /// For showing and merging agents' changes. `None` if there are no projects.
+    pub workspace: Option<Arc<dyn Workspace>>,
     /// The `wyrtloom.toml` the host was started with.
     pub config_path: String,
 }
