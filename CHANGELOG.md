@@ -2,6 +2,17 @@
 
 ---
 
+## Hermes Agent as a provider (2026-12-12)
+
+- **`wyrtloom-provider-hermes` is in the plugin catalog**, so tasks can be done by a local Hermes
+  Agent. Ollama is still the default. The steps are in the comments of `wyrtloom.toml`.
+- **It is an agent with a terminal, not just a model**, so it is refused unless its entry declares
+  `shell` and `allow_shell` is true. Whoever may run tasks can then run commands as the Hermes user.
+- The key comes from `HERMES_API_KEY` only and is sent only to loopback.
+- **Building now needs `../wyrtloom-provider-hermes`** checked out beside this repo.
+
+---
+
 ## Answering a blocked agent (2026-12-12)
 
 - **A blocked agent's question is saved on the board with its conversation**, and an answer from

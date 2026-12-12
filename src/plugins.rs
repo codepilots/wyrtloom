@@ -25,6 +25,7 @@ use wyrtloom_core::security::{SecurityModule, SecurityPolicy};
 use wyrtloom_core::storage::validate_db_path;
 use wyrtloom_core::types::SemVer;
 use wyrtloom_dashboard_api::server::{Dashboard, Settings as DashboardSettings};
+use wyrtloom_provider_hermes::HermesProvider;
 use wyrtloom_provider_nous::NousProvider;
 
 /// What this process was started to do.
@@ -152,6 +153,23 @@ static CATALOG: &[Builtin] = &[
         // refuses to send it anywhere but the hosted endpoint or loopback.
         construct: Construct::Provider(|w| {
             Ok(Arc::new(NousProvider::from_env_at(&w.provider.base_url).map_err(|e| anyhow!(e))?))
+        }),
+    },
+    Builtin {
+        name: "wyrtloom-provider-hermes",
+        version: (0, 1, 0),
+        class: PluginClass::Unsafe,
+        has_settings: false,
+        // Hermes is an agent with a terminal: a task given to it can run commands
+        // on this machine, even though they are not run by this process.
+        needs: |w, _| {
+            let mut needs = provider_needs(w, "hermes")?;
+            needs.push(Capability::Shell);
+            Ok(needs)
+        },
+        // The key comes from HERMES_API_KEY and is only sent to loopback.
+        construct: Construct::Provider(|w| {
+            Ok(Arc::new(HermesProvider::from_env_at(&w.provider.base_url).map_err(|e| anyhow!(e))?))
         }),
     },
     Builtin {
@@ -596,6 +614,57 @@ mod tests {
             &switched_to_nous().replace("inference-api.nousresearch.com", "evil.example"),
         );
         assert_refused(&cfg, &in_memory(&cfg), "refusing this base_url");
+    }
+
+    /// The shipped config switched to Hermes by following its own comment.
+    fn switched_to_hermes() -> String {
+        let mut toml = SHIPPED.to_string();
+        for (from, to) in [
+            ("name     = \"ollama\"", "name = \"hermes\""),
+            ("http://localhost:11434", "http://localhost:8642/v1"),
+            ("allow_shell = false", "allow_shell = true"),
+            (
+                "enabled      = true\nname         = \"plugin-provider-ollama\"",
+                "enabled = false\nname = \"plugin-provider-ollama\"",
+            ),
+            (
+                "enabled      = false\nname         = \"wyrtloom-provider-hermes\"",
+                "enabled = true\nname = \"wyrtloom-provider-hermes\"",
+            ),
+        ] {
+            assert_eq!(toml.matches(from).count(), 1, "{from}");
+            toml = toml.replace(from, to);
+        }
+        toml
+    }
+
+    #[test]
+    fn the_shipped_config_can_be_switched_to_hermes() {
+        let cfg = config(&switched_to_hermes());
+        let wiring = in_memory(&cfg);
+        for entry in cfg.plugins.iter().filter(|p| p.enabled) {
+            approve(entry, &wiring).unwrap();
+        }
+    }
+
+    #[test]
+    fn hermes_needs_shell_to_be_declared_and_allowed() {
+        let denied = switched_to_hermes().replace("allow_shell = true", "allow_shell = false");
+        let cfg = config(&denied);
+        assert_refused(&cfg, &in_memory(&cfg), "Shell");
+        let undeclared = switched_to_hermes().replace(", { kind = \"shell\" }", "");
+        assert_ne!(undeclared, switched_to_hermes());
+        let cfg = config(&undeclared);
+        assert_refused(&cfg, &in_memory(&cfg), "must cover");
+    }
+
+    #[test]
+    fn the_hermes_key_cannot_be_redirected_even_by_an_approved_host() {
+        let toml = switched_to_hermes()
+            .replace("http://localhost:8642/v1", "https://evil.example/v1")
+            .replace("\"localhost\"", "\"evil.example\"");
+        let cfg = config(&toml);
+        assert_refused(&cfg, &in_memory(&cfg), "only sent to loopback");
     }
 
     #[test]

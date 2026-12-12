@@ -22,6 +22,7 @@ Per-repo security models:
 - TOFU client auth — [`wyrtloom-clientauth-tofu`](https://github.com/codepilots/wyrtloom-clientauth-tofu/blob/main/SECURITY.md).
 - Web SPA client — [`wyrtloom-dashboard-web`](https://github.com/codepilots/wyrtloom-dashboard-web/blob/main/SECURITY.md).
 - LLM provider — [`wyrtloom-provider-nous`](https://github.com/codepilots/wyrtloom-provider-nous/blob/main/SECURITY.md).
+- Agent as provider (runs commands) — [`wyrtloom-provider-hermes`](https://github.com/codepilots/wyrtloom-provider-hermes/blob/main/SECURITY.md).
 
 ---
 

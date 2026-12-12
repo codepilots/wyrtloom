@@ -49,6 +49,15 @@ capabilities = [{ kind = "file_write", target = "." }]
 #      "inference-api.nousresearch.com"
 #   3. swap the two `enabled` flags below
 #   4. set NOUS_API_KEY in the environment; never put the key in this file
+#
+# To have tasks done by a local Hermes Agent. It is an agent with a terminal, not
+# just a model: whoever may run tasks can then run commands on this machine. Give
+# it a Hermes profile of its own. See the plugin's README.
+#   1. [provider]: name = "hermes", base_url = "http://localhost:8642/v1",
+#      model = the profile's name in Hermes ("hermes-agent" for the default one)
+#   2. [security]: allow_shell = true
+#   3. enable wyrtloom-provider-hermes below instead of plugin-provider-ollama
+#   4. set HERMES_API_KEY in the environment to that profile's API_SERVER_KEY
 [[plugin]]
 enabled      = true
 name         = "plugin-provider-ollama"
@@ -64,6 +73,14 @@ version      = "0.1.0"
 class        = "unsafe"
 implements   = [{ contract = "wyrtloom.provider", version = "0.1.0" }]
 capabilities = [{ kind = "network", target = "inference-api.nousresearch.com" }]
+
+[[plugin]]
+enabled      = false
+name         = "wyrtloom-provider-hermes"
+version      = "0.1.0"
+class        = "unsafe"
+implements   = [{ contract = "wyrtloom.provider", version = "0.1.0" }]
+capabilities = [{ kind = "network", target = "localhost" }, { kind = "shell" }]
 
 [[plugin]]
 name         = "plugin-logger-sqlite"

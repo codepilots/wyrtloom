@@ -22,6 +22,7 @@ wyrtloom-store-sqlite/         # out-of-tree: PersistenceProvider over SQLite
 wyrtloom-users/                # out-of-tree: UserDirectory (argon2id) over a store
 wyrtloom-clientauth-tofu/      # out-of-tree: ClientAuthScheme (TOFU, ed25519 + P-256)
 wyrtloom-provider-nous/        # out-of-tree: LlmProvider for the Nous Portal
+wyrtloom-provider-hermes/      # out-of-tree: LlmProvider for a local Hermes Agent
 wyrtloom-dashboard-api/        # the frontend-agnostic HTTP API (axum)
 wyrtloom-dashboard-web/        # the React + Vite SPA (one client of the API)
 ```
@@ -121,6 +122,7 @@ cd wyrtloom-store-sqlite   && cargo test
 cd wyrtloom-users          && cargo test
 cd wyrtloom-clientauth-tofu && cargo test
 cd wyrtloom-provider-nous  && cargo test   # rustls — no system TLS needed
+cd wyrtloom-provider-hermes && cargo test
 ```
 
 The storage-backed plugins (`users`, `clientauth-tofu`) carry

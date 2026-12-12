@@ -91,6 +91,8 @@ These are checked out alongside `wyrtloom` (e.g. `../wyrtloom-config`):
 - **`wyrtloom-provider-nous`** — a hosted Nous Research LLM provider plugin
   (`wyrtloom.provider`), an alternative to the local Ollama provider; reads
   `NOUS_API_KEY`.
+- **`wyrtloom-provider-hermes`** — has tasks done by a local Hermes Agent, which can run
+  commands (`wyrtloom.provider`); reads `HERMES_API_KEY`.
 - **`wyrtloom-dashboard-api`** — the secure, frontend-agnostic axum HTTP API that
   composes the storage / user / client-auth / kanban / config / logger crates
   behind a default-deny, RBAC-gated router. See [deployment.md](https://github.com/codepilots/wyrtloom-dashboard-api/blob/main/docs/deployment.md).
@@ -108,7 +110,7 @@ export PATH="/home/autumn/.hermes/profiles/coder/home/.rustup/toolchains/stable-
 ```
 
 The workspace needs these repos checked out beside it: `wyrtloom-config`, `wyrtloom-provider-nous`,
-`wyrtloom-dashboard-api`, `wyrtloom-store-sqlite`, `wyrtloom-users` and `wyrtloom-clientauth-tofu`.
+`wyrtloom-provider-hermes`, `wyrtloom-dashboard-api`, `wyrtloom-store-sqlite`, `wyrtloom-users` and `wyrtloom-clientauth-tofu`.
 Then build and test from the `wyrtloom` repo root:
 
 ```sh
@@ -160,6 +162,8 @@ Useful environment variables for the demo (all optional):
   rules for `[storage] logger_db`.
 - `NOUS_API_KEY` — API key for the hosted Nous provider; required only when that provider
   is enabled in `wyrtloom.toml`.
+- `HERMES_API_KEY` — the Hermes profile's `API_SERVER_KEY`; required only when the Hermes
+  provider is enabled.
 - `WYRTLOOM_INTERACTIVE` — when set, the pipeline uses the interactive CLI human
   escalation instead of the scripted "stop" escalation.
 - `WYRTLOOM_DEBUG` — when set, the pipeline echoes model-derived content (off by

@@ -51,6 +51,7 @@ Per the one-repo-per-implementation rule, each plugin and the dashboard document
 | User directory (argon2 + RBAC) | `wyrtloom-users` | [README](https://github.com/codepilots/wyrtloom-users) · [SECURITY](https://github.com/codepilots/wyrtloom-users/blob/main/SECURITY.md) |
 | Client auth (TOFU ed25519/P-256) | `wyrtloom-clientauth-tofu` | [README](https://github.com/codepilots/wyrtloom-clientauth-tofu) · [SECURITY](https://github.com/codepilots/wyrtloom-clientauth-tofu/blob/main/SECURITY.md) |
 | LLM provider (Nous Portal) | `wyrtloom-provider-nous` | [README](https://github.com/codepilots/wyrtloom-provider-nous) · [SECURITY](https://github.com/codepilots/wyrtloom-provider-nous/blob/main/SECURITY.md) |
+| LLM provider (local Hermes Agent) | `wyrtloom-provider-hermes` | [README](https://github.com/codepilots/wyrtloom-provider-hermes) · [SECURITY](https://github.com/codepilots/wyrtloom-provider-hermes/blob/main/SECURITY.md) |
 
 In-tree v0.1 plugins (Ollama provider, SQLite kanban/logger, wasmtime sandbox, tokio bus, CLI
 escalation) and the W1–W13 "Conversation" plugins live under `crates/` here, each with its own

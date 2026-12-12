@@ -196,7 +196,7 @@ repository**. The in-tree `crates/` mirror the default v0.1 implementations.
 | Contract id | Core trait (`crates/core/src/…`) | Default implementation plugin(s) |
 |---|---|---|
 | `wyrtloom.kanban` | `kanban::KanbanBoard` | `plugin-kanban-sqlite` |
-| `wyrtloom.provider` | `provider::LlmProvider` | `plugin-provider-ollama` (default); `wyrtloom-provider-nous` |
+| `wyrtloom.provider` | `provider::LlmProvider` | `plugin-provider-ollama` (default); `wyrtloom-provider-nous`; `wyrtloom-provider-hermes` |
 | `wyrtloom.persistence` | `persistence::PersistenceProvider` | `wyrtloom-store-sqlite` |
 | `wyrtloom.users` | `users::UserDirectory` | `wyrtloom-users` (argon2 over persistence) |
 | `wyrtloom.client_auth` | `client_auth::ClientAuthScheme` | `wyrtloom-clientauth-tofu` (TOFU + asymmetric keys) |

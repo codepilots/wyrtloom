@@ -42,7 +42,7 @@ unknown keys, and refused for every other plugin: an ignored setting would leave
 | Capability says `.` but the database is in `/etc` | Requirement is derived from the real path, not from a constant |
 | `base_url` points at a remote `https` host that was never approved | Its host must be declared and in `network_allowlist` |
 | `file:%2e%2e/x` hides a parent directory from the `..` check | `file:` URIs refused in `validate_db_path` |
-| A config editor points `base_url` at their own server to collect the provider's API key | The key is read from `NOUS_API_KEY`, never the config, and `NousProvider::from_env_at` sends it only to the hosted Nous endpoint or loopback |
+| A config editor points `base_url` at their own server to collect the provider's API key | The key is read from `NOUS_API_KEY`, never the config, and `NousProvider::from_env_at` sends it only to the hosted Nous endpoint or loopback. `HERMES_API_KEY` is treated the same way and goes only to loopback |
 | Two plugins claim one contract, so load order decides which wins | Refused as ambiguous |
 | A required plugin is missing or disabled | Refused, naming the contract; there is no built-in fallback |
 | Unknown plugin name, or an entry left stale by an upgrade | Refused |
@@ -58,10 +58,15 @@ unknown keys, and refused for every other plugin: an ignored setting would leave
 
 ## Choosing a provider
 
-Two providers are compiled in: `plugin-provider-ollama` (local, the default) and
-`wyrtloom-provider-nous` (hosted). Exactly one may be enabled, and `[provider] name` must match
+Three providers are compiled in: `plugin-provider-ollama` (local, the default),
+`wyrtloom-provider-nous` (hosted) and `wyrtloom-provider-hermes` (a local agent). Exactly one may be enabled, and `[provider] name` must match
 it. The steps to switch are in the comments of `wyrtloom.toml`. Nous needs `NOUS_API_KEY` in the
 environment, sends task prompts to a third party, and is billed per token.
+
+Hermes is an agent with a terminal, so its entry must declare `shell` and `[security] allow_shell`
+must be true. Whoever may run tasks can then run commands as the Hermes user, and Wyrtloom does not
+sandbox them. It needs `HERMES_API_KEY`. Read the plugin's
+[SECURITY.md](https://github.com/codepilots/wyrtloom-provider-hermes/blob/main/SECURITY.md) first.
 
 ## Adding a plugin
 

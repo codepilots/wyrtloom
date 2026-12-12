@@ -189,7 +189,7 @@ pub enum KanbanError {
 
 - **Contract id / version:** `wyrtloom.provider` — `0.1.0`
 - **Source:** `provider.rs`
-- **Implemented by:** `plugin-provider-ollama` (default, local), `wyrtloom-provider-nous`
+- **Implemented by:** `plugin-provider-ollama` (default, local), `wyrtloom-provider-nous`, `wyrtloom-provider-hermes`
 
 ### Trait
 

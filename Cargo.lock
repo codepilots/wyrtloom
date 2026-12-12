@@ -3841,6 +3841,7 @@ dependencies = [
  "wyrtloom-config",
  "wyrtloom-core",
  "wyrtloom-dashboard-api",
+ "wyrtloom-provider-hermes",
  "wyrtloom-provider-nous",
 ]
 
@@ -3905,6 +3906,16 @@ dependencies = [
  "wyrtloom-core",
  "wyrtloom-store-sqlite",
  "wyrtloom-users",
+]
+
+[[package]]
+name = "wyrtloom-provider-hermes"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "serde_json",
+ "url",
+ "wyrtloom-core",
 ]
 
 [[package]]
