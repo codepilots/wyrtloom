@@ -34,6 +34,7 @@ each component documents itself in its own repo (linked below).
 - **[workspaces.md](workspaces.md)** — choosing a plugin for each project's files: Git or plain folders. Repositories from an address are not built yet
 - **[choosing-models.md](choosing-models.md)** — picking a model first, and which provider pays for it in which order
 - **[routing.md](routing.md)** — letting a plugin pick the model for a card
+- **[skills.md](skills.md)** — plan, not built: collecting skills, giving cards the ones that fit, and improving them
 - **[agent-loop.md](agent-loop.md)** — several tools in one run: how agents look around, change files and correct themselves
 - **[checks.md](checks.md)** — running and judging a project's tests, and recording the result, for Python so far, with the
   [research behind it](checks-research.md)
