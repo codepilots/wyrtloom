@@ -34,8 +34,8 @@ each component documents itself in its own repo (linked below).
 - **[checks.md](checks.md)** — running and judging a project's tests, and recording the result, for Python so far, with the
   [research behind it](checks-research.md)
 - **[settings.md](settings.md)** — how plugins publish their settings, and how the dashboard shows and saves them
-- **[plugin-messages.md](plugin-messages.md)** — design, not built: plugins declare what they publish and listen for, with announcements and
-  checkpoints that wait for an answer
+- **[plugin-messages.md](plugin-messages.md)** — plugins declare what they publish and listen for, with announcements and
+  checkpoints that wait for an answer, and the ten plugins that use them
 - **[development.md](development.md)** — toolchain, repo layout, per-repo build/test, and the
   test-first / code-review / security-audit conventions.
 
@@ -62,6 +62,16 @@ Per the one-repo-per-implementation rule, each plugin and the dashboard document
 | LLM provider (local Hermes Agent) | `wyrtloom-provider-hermes` | [README](https://github.com/codepilots/wyrtloom-provider-hermes) · [SECURITY](https://github.com/codepilots/wyrtloom-provider-hermes/blob/main/SECURITY.md) |
 | Checks of Python projects | `wyrtloom-check-python` | [README](https://github.com/codepilots/wyrtloom-check-python) · [SECURITY](https://github.com/codepilots/wyrtloom-check-python/blob/main/SECURITY.md) |
 | Project files (Git branches) | `wyrtloom-workspace-git` | [README](https://github.com/codepilots/wyrtloom-workspace-git) · [SECURITY](https://github.com/codepilots/wyrtloom-workspace-git/blob/main/SECURITY.md) |
+| Clock | `wyrtloom-clock` | in the folder beside this one, not published yet |
+| Stalled cards | `wyrtloom-stall-watch` | in the folder beside this one, not published yet |
+| Passwords and keys in work | `wyrtloom-secret-scan` | in the folder beside this one, not published yet |
+| Protected files | `wyrtloom-protected-paths` | in the folder beside this one, not published yet |
+| New dependencies | `wyrtloom-dependency-guard` | in the folder beside this one, not published yet |
+| Second look at tests | `wyrtloom-review-tests` | in the folder beside this one, not published yet |
+| Tests after merging | `wyrtloom-recheck-merged` | in the folder beside this one, not published yet |
+| Cards for failing tests | `wyrtloom-fix-tests` | in the folder beside this one, not published yet |
+| Notifications | `wyrtloom-notify-webhook` | in the folder beside this one, not published yet |
+| Journal | `wyrtloom-journal` | in the folder beside this one, not published yet |
 
 In-tree v0.1 plugins (Ollama provider, SQLite kanban/logger, wasmtime sandbox, tokio bus, CLI
 escalation) and the W1–W13 "Conversation" plugins live under `crates/` here, each with its own

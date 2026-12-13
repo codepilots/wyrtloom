@@ -124,6 +124,20 @@ escapes its own markup:
 - **Good hides the worst case.** In 1 of 5, 2 of 5 and 1 of 8 runs the work was Good with neither bug fixed, so its tests pass on code that is wrong.
 - In one earlier run the agent repeated an edit that changed nothing, as the tool said "changed". That is an error now, and a repeated step is warned about.
 
+### Can a second agent find tests that confirm a bug?
+
+With the plugin `wyrtloom-review-tests` in the real host, 2026-12-12. Six tiny Python functions, each in two forms: one has a bug that its test confirms,
+the other is right. Solar Mini judged each twice, on a card that saw the request, the change and the files. The request did not say what the function should do,
+but its documentation did.
+
+| | Objected | Passed |
+|---|---|---|
+| Test confirms a bug | 8 of 12 | 4 of 12 |
+| Test is right | 0 of 12 | 12 of 12 |
+
+It never saw that a voucher larger than the price pays money out. Two others it found once and missed once. Each took 2 to 5 seconds. The sample is small and
+the functions were easy: the objections look reliable, and a pass proves nothing.
+
 ## What follows for the design
 
 | Finding | Choice |

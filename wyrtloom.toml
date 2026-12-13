@@ -30,6 +30,17 @@ model    = "llama3.2:3b"
 # model allows, for example 131072.
 context_tokens = 8192
 
+# Others that a card may be given to instead. The plugin of each must be enabled below, and
+# its host allowed for that plugin and in [security]. If one of them can run commands
+# (Hermes), whoever may run cards can run commands on this machine through it.
+#
+# [[provider_choice]]
+# id       = "large"      # what cards show and keep
+# name     = "nous"       # ollama, nous or hermes
+# base_url = "https://inference-api.nousresearch.com/v1"
+# model    = "Hermes-4-405B"
+# context_tokens = 131072
+
 [storage]
 # The core's SQLite files. `wyrtloom serve` opens them and lends them to the
 # dashboard, which opens neither itself.
@@ -97,12 +108,13 @@ parallel = 1
 
 [[plugin]]
 name         = "plugin-kanban-sqlite"
-version      = "0.6.0"
+version      = "0.7.0"
 class        = "unsafe"
-implements   = [{ contract = "wyrtloom.kanban", version = "0.6.0" }]
+implements   = [{ contract = "wyrtloom.kanban", version = "0.7.0" }]
 capabilities = [{ kind = "file_write", target = "." }]
 
-# Exactly one provider may be enabled. To use Nous instead of Ollama:
+# Each provider that [provider] or a [[provider_choice]] names must be enabled, and no
+# other. To use Nous instead of Ollama:
 #   1. [provider]: name = "nous", model = "Hermes-4-70B" (or another Nous model),
 #      base_url = "https://inference-api.nousresearch.com/v1"
 #   2. [security]: in network_allowlist, replace "localhost" with
@@ -176,9 +188,9 @@ implements = [{ contract = "wyrtloom.escalation", version = "0.1.0" }]
 
 [[plugin]]
 name       = "plugin-bus-tokio"
-version    = "0.1.0"
+version    = "1.0.0"
 class      = "safe"
-implements = [{ contract = "wyrtloom.bus", version = "0.1.0" }]
+implements = [{ contract = "wyrtloom.bus", version = "1.0.0" }]
 
 # Checks Python projects: see [check]. Needs the programs bwrap, systemd-run and uv.
 [[plugin]]
@@ -188,6 +200,14 @@ class        = "unsafe"
 enabled      = false
 implements   = [{ contract = "wyrtloom.check", version = "0.1.0" }]
 capabilities = [{ kind = "sandboxed_run" }, { kind = "file_write", target = "." }]
+# Which messages it may hear. Without this no checks run. required: merging work that it
+# did not answer for needs a second yes. See docs/plugin-messages.md.
+listens      = [{ topic = "work.finished", version = "1.0", answers = true, required = true }]
+
+# Ten more plugins listen for messages: clock, stall-watch, secret-scan, protected-paths,
+# dependency-guard, review-tests, recheck-merged, fix-tests, notify-webhook and journal.
+# Turn them on in the dashboard's Settings, which shows what each wants and writes its entry
+# here. For entries written by hand see docs/plugin-messages.md.
 
 # The dashboard: a frontend that shows the core's state and queues task runs. It
 # starts with `wyrtloom serve`, never with the demo. Set enabled = false to serve

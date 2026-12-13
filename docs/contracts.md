@@ -47,7 +47,8 @@ The contract ids and their v0.1 floor versions come from
 | `wyrtloom.sandbox` | `0.1.0` |
 | `wyrtloom.logger` | `0.1.0` |
 | `wyrtloom.escalation` | `0.1.0` |
-| `wyrtloom.bus` | `0.1.0` |
+| `wyrtloom.bus` | `1.0.0` |
+| `wyrtloom.listener` | `0.1.0` |
 | `wyrtloom.persistence` | `0.1.0` |
 | `wyrtloom.users` | `0.1.0` |
 | `wyrtloom.client_auth` | `0.1.0` |
@@ -59,10 +60,11 @@ The contract ids and their v0.1 floor versions come from
 ## 1. `KanbanBoard` — `wyrtloom.kanban`
 
 - **Contract id / version:** `wyrtloom.kanban` — floor `0.1.0`; `plugin-kanban-sqlite`
-  **declares `0.6.0`** (`0.2.0` added the defaulted `list`; `0.3.0` run requests and stored
+  **declares `0.7.0`** (`0.2.0` added the defaulted `list`; `0.3.0` run requests and stored
   results; `0.4.0` questions and answers; `0.5.0` delegation and waiting runs;
   `0.6.0` project files and locks, stopping a running card,
-  and continuing one whose run has ended).
+  and continuing one whose run has ended; `0.7.0` messages, plugins' answers, follow-up
+  cards, and a provider for each card).
 - **Source:** `kanban.rs`
 - **Implemented by:** `plugin-kanban-sqlite`
 
@@ -634,40 +636,34 @@ pub enum SandboxError {
 
 ---
 
-## 8. `MessageBus` — `wyrtloom.bus`
+## 8. `MessageBus` and `Listener` — `wyrtloom.bus`, `wyrtloom.listener`
 
-- **Contract id / version:** `wyrtloom.bus` — `0.1.0`
-- **Source:** `bus.rs`
-- **Implemented by:** `plugin-bus-tokio` (in-process Tokio channels)
-
-### Trait + bootstrap primitive
+- **Contract id / version:** `wyrtloom.bus` — `1.0.0`; `wyrtloom.listener` — `0.1.0`
+- **Source:** `bus.rs`, `listener.rs`, `messages.rs`
+- **Implemented by:** `plugin-bus-tokio`; ten listeners, see [plugin-messages.md](plugin-messages.md)
 
 ```rust
 pub trait MessageBus: Send + Sync {
-    fn publish(&self, event: Event) -> Result<(), BusError>;
-    fn subscribe(&self, topic: Topic) -> tokio::sync::broadcast::Receiver<Event>;
+    fn publish(&self, message: &Message) -> Result<(), BusError>;
+    fn subscribe(&self, subscription: Subscription) -> Result<(), BusError>;
+    fn status(&self) -> Vec<Status>;
 }
 
-/// Minimal synchronous bus that exists BEFORE any plugin loads — solves the
-/// chicken-and-egg: you cannot load a bus *plugin* until something can carry the
-/// "loaded" signal. Implements MessageBus over a tokio broadcast channel.
-pub struct BootstrapBus { /* … */ }
-impl BootstrapBus { pub fn new() -> Self; }
+pub enum BusError { Store(String), Twice(String) }
 ```
 
-### Supporting types + error enum
+### Implementors of `MessageBus` MUST
 
-```rust
-pub struct Event { pub topic: Topic, pub payload: serde_json::Value }
-// Event::new(topic, payload)
+- Keep a message before `publish` returns, and deliver it even if the program stops in between.
+- Give each listener its messages in order, at least once, and go on after a restart where it was.
+- Keep listeners apart: one that is slow, fails or panics holds up no other.
+- Give up on a message after a few attempts, and say so in `status`.
 
-pub enum BusError { PublishFailed(String), NoSubscribers(String) }
-```
+### Implementors of `Listener` MUST
 
-### Implementors MUST
-
-- Deliver an `Event` to subscribers of its `topic`. `BootstrapBus::publish` deliberately
-  succeeds with no subscribers (expected during early bootstrap before anything subscribes).
+- Expect a message more than once, and look at the board for what is true now.
+- Call no model. Answer `Ask` instead, and the host runs a card.
+- Take every text from a card or a project for data.
 
 ---
 

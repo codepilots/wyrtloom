@@ -10,7 +10,8 @@ use wyrtloom_core::frontend::{CoreHandles, ReadOnlyLog};
 use wyrtloom_config::{Config, DelegationMode, DelegationSection};
 use wyrtloom_core::kanban::Limits;
 use wyrtloom_core::check::Checks;
-use wyrtloom_core::pipeline::{Delegation, EscalationMode, Pipeline, PipelineOutcome};
+use wyrtloom_core::hub::Hub;
+use wyrtloom_core::pipeline::{Delegation, EscalationMode, Model, Pipeline, PipelineOutcome};
 use wyrtloom_core::profile::TaskProfile;
 use wyrtloom_core::report::Recorder;
 use wyrtloom_core::sandbox::{ResourceLimits, SafeModule};
@@ -61,15 +62,9 @@ fn main() -> anyhow::Result<()> {
     println!("[boot] {} security decisions recorded", sys.security.audit_log_snapshot().len());
     println!("[boot] All plugins instantiated ✓");
 
-    let mut profile = TaskProfile::default_v01();
-    // The model is a single source of truth in wyrtloom.toml [provider], not
-    // baked into the profile's default.
-    profile.model = cfg.provider.model.clone();
-    profile.provider = cfg.provider.name.clone();
-
     match mode {
-        Mode::Demo => demo(plugins, profile),
-        Mode::Serve => serve(plugins, profile, wiring, &cfg),
+        Mode::Demo => demo(plugins),
+        Mode::Serve => serve(plugins, wiring, &cfg),
     }
 }
 
@@ -87,6 +82,19 @@ fn recorder(names: bool) -> anyhow::Result<Recorder> {
 /// The smallest output budget in which an agent can write down a whole plan.
 const DELEGATION_OUTPUT_TOKENS: u32 = 2048;
 
+/// Extra output room for plans, if cards may be split.
+fn profile_for(provider: &plugins::Provider, splits: bool) -> TaskProfile {
+    let mut profile = TaskProfile::default_v01();
+    // The model is a single source of truth in wyrtloom.toml, not baked into the
+    // profile's default.
+    profile.model = provider.section.model.clone();
+    profile.provider = provider.section.name.clone();
+    if splits {
+        profile.max_output_tokens = profile.max_output_tokens.max(DELEGATION_OUTPUT_TOKENS);
+    }
+    profile
+}
+
 fn delegation(cfg: &DelegationSection) -> Option<Delegation> {
     let auto = match cfg.mode {
         DelegationMode::Off => return None,
@@ -95,38 +103,49 @@ fn delegation(cfg: &DelegationSection) -> Option<Delegation> {
     };
     Some(Delegation {
         auto,
-        limits: Limits {
-            max_depth: cfg.max_depth,
-            max_parts: cfg.max_parts,
-            max_cards: cfg.max_cards,
-        },
+        limits: limits(cfg),
         max_calls: cfg.max_calls,
     })
+}
+
+fn limits(cfg: &DelegationSection) -> Limits {
+    Limits { max_depth: cfg.max_depth, max_parts: cfg.max_parts, max_cards: cfg.max_cards }
 }
 
 /// Run requested tasks, and the frontend if there is one, until either stops.
 /// Neither should, so returning at all is an error.
 fn serve(
     plugins: Plugins,
-    mut profile: TaskProfile,
     wiring: Wiring,
     cfg: &Config,
 ) -> anyhow::Result<()> {
     let delegation = delegation(&cfg.delegation);
     let parallel = cfg.worker.parallel;
-    // An agent with a terminal has tools and steps of its own.
-    let steps = (!plugins.runs_commands).then_some(StepLimits {
-        max_steps: cfg.agent.max_steps,
-        max_tools: cfg.agent.max_tools,
-        max_calls: cfg.delegation.max_calls,
-        context_tokens: cfg.provider.context_tokens,
-    });
+    let models: Vec<_> = plugins
+        .providers
+        .iter()
+        .map(|p| Model {
+            id: p.info.id.clone().unwrap_or_default(),
+            provider: p.provider.clone(),
+            profile: profile_for(p, delegation.is_some()),
+            // An agent with a terminal has tools and steps of its own.
+            steps: (!p.info.runs_commands).then_some(StepLimits {
+                max_steps: cfg.agent.max_steps,
+                max_tools: cfg.agent.max_tools,
+                max_calls: cfg.delegation.max_calls,
+                context_tokens: p.section.context_tokens,
+            }),
+        })
+        .collect();
+    let Some((usual, others)) = models.split_first() else { anyhow::bail!("there is no provider") };
+    for p in &plugins.providers[1..] {
+        println!("[boot] cards may choose {}: {} {}", p.info.id.as_deref().unwrap_or_default(), p.info.name, p.info.model);
+    }
     match delegation {
         None => println!("[boot] agents may not split their cards"),
         Some(d) => {
             let how = if d.auto { "without asking" } else { "once an Operator approves" };
             println!("[boot] agents may split their cards {how}");
-            profile.max_output_tokens = profile.max_output_tokens.max(DELEGATION_OUTPUT_TOKENS);
         }
     }
     // Keep the single-worker lock until the process ends.
@@ -140,18 +159,40 @@ fn serve(
             max_faults: cfg.check.max_faults,
             min_lines: cfg.check.min_lines,
             send_back: cfg.check.send_back,
+            required: plugins::checks_required(cfg),
             busy: Default::default(),
         })
     });
     let recorder = checks.as_ref().map(|_| recorder(cfg.check.report_names).map(Arc::new)).transpose()?;
+    let standing = plugins::standing(cfg);
+    let has_say = !plugins.members.is_empty() || !standing.is_empty();
+    let hub = has_say.then(|| plugins::topics(cfg)).transpose()?.map(|topics| {
+        Arc::new(Hub {
+            members: plugins.members,
+            topics,
+            board: plugins.kanban.clone(),
+            workspace: plugins.workspace.clone(),
+            checks: checks.clone(),
+            limits: limits(&cfg.delegation),
+            // One that can run commands is for a person to choose.
+            providers: plugins.providers.iter().filter(|p| !p.info.runs_commands).filter_map(|p| p.info.id.clone()).collect(),
+            standing,
+            published: Default::default(),
+            bus: Default::default(),
+        })
+    });
     let core = CoreHandles {
+        providers: plugins.providers.iter().map(|p| p.info.clone()).collect(),
         recorder,
-        settings: Some(Arc::new(HostSettings::new(cfg.clone(), wiring.config_path.clone()))),
+        settings: Some(Arc::new(HostSettings::new(cfg.clone(), wiring.config_path.clone(), plugins.bus.clone()))),
         board: plugins.kanban.clone(),
         calls: Arc::new(ReadOnlyLog::new(plugins.logger.clone())),
         workspace: plugins.workspace.clone(),
         config_path: wiring.config_path,
     };
+    for note in plugins::notes(cfg)? {
+        println!("[boot] {note}");
+    }
     if let Some(workspace) = &plugins.workspace {
         let projects = workspace.projects();
         println!("[boot] projects: {}", if projects.is_empty() { "none yet".into() } else { projects.join(", ") });
@@ -159,7 +200,9 @@ fn serve(
     let worker = |n| Worker {
         pipeline: Pipeline {
             kanban: plugins.kanban.clone(),
-            provider: plugins.provider.clone(),
+            provider: usual.provider.clone(),
+            others: others.to_vec(),
+            hub: hub.clone(),
             logger: plugins.logger.clone(),
             escalation: if wiring.interactive {
                 EscalationMode::Ask(plugins.escalation.clone())
@@ -167,12 +210,12 @@ fn serve(
                 // Waiting here would hold up every other task.
                 EscalationMode::Save
             },
-            profile: profile.clone(),
+            profile: usual.profile.clone(),
             // Distinct from the demo's id, so recovery never touches its tasks.
             agent_id: worker::agent_id("agent:wyrtloom-worker", n),
             delegation,
             workspace: plugins.workspace.clone(),
-            steps,
+            steps: usual.steps,
             checks: checks.clone(),
         },
         poll: Duration::from_millis(500),
@@ -180,6 +223,16 @@ fn serve(
     let interrupted = worker(1).recover().map_err(|e| anyhow::anyhow!("recovering tasks: {e}"))?;
     if interrupted > 0 {
         println!("[worker] {interrupted} interrupted task(s) marked blocked");
+    }
+
+    if let Some(hub) = &hub {
+        if let Some(bus) = &plugins.bus {
+            hub.start(bus.clone()).map_err(|e| anyhow::anyhow!("starting the plugins that listen: {e}"))?;
+        }
+        let names: Vec<_> = hub.members.iter().map(|m| m.name.as_str()).collect();
+        if !names.is_empty() {
+            println!("[boot] listening: {}", names.join(", "));
+        }
     }
 
     let (tx, rx) = mpsc::channel();
@@ -213,7 +266,8 @@ fn supervise(
 }
 
 /// Boot checks plus one example task.
-fn demo(plugins: Plugins, profile: TaskProfile) -> anyhow::Result<()> {
+fn demo(plugins: Plugins) -> anyhow::Result<()> {
+    let Some(usual) = plugins.providers.first() else { anyhow::bail!("there is no provider") };
     // ── Demo: sandbox isolation test ──────────────────────────────────────────
     println!("\n--- Sandbox isolation demo ---");
     let wat_ok = r#"
@@ -247,15 +301,17 @@ fn demo(plugins: Plugins, profile: TaskProfile) -> anyhow::Result<()> {
 
     let pipeline = Pipeline {
         kanban:     plugins.kanban,
-        provider:   plugins.provider,
+        provider:   usual.provider.clone(),
         logger:     plugins.logger,
         escalation: EscalationMode::Ask(plugins.escalation),
-        profile,
+        profile:    profile_for(usual, false),
         agent_id:   "agent:wyrtloom-v01".into(),
         delegation: None,
         workspace: None,
         steps: None,
         checks: None,
+        hub: None,
+        others: vec![],
     };
 
     let prompt = r#"What is 2 + 2? Answer with {"status":"done","result":"4"}"#;

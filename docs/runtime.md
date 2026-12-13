@@ -31,6 +31,27 @@ runtime on an existing board never spends money by itself.
 A blocked task stays `Blocked` with the agent's question. An answer continues the conversation
 ([blocked-agent-replies.md](blocked-agent-replies.md)); requesting a run starts over, and any run that has ended can be continued.
 
+## Which provider runs a card
+
+`[provider]` is the usual one. Others are named in the config:
+
+```toml
+[[provider_choice]]
+id       = "large"
+name     = "nous"
+base_url = "https://inference-api.nousresearch.com/v1"
+model    = "Hermes-4-405B"
+context_tokens = 131072
+```
+
+The plugin of each must be enabled, and its host allowed for that plugin and in `[security]`. Then a card can be given to one, when it is created or in its
+details while it does not run. Each choice has its own context size. `GET /api/providers` lists them, and `PUT /api/tasks/:id/provider` changes a card's (Operator).
+
+- **A card that names a provider which is gone is blocked,** and not run by another: you may have chosen it for what it costs or who sees your code.
+- Parts of a card use the provider of that card. A plugin's card can name one.
+- The board records who changed it.
+- With Hermes as a choice, whoever may run cards can run commands on this computer, as Hermes has a terminal.
+
 ## What the model replied
 
 Every reply is kept word for word in the call log (`[storage] logger_db`), up to 256 KiB each, also when it

@@ -22,8 +22,9 @@ So `required ⊆ declared ⊆ policy`, and any gap stops the boot.
 
 1. Load and validate the config, once.
 2. Match each enabled entry to the catalog. Disabled entries are ignored.
-3. Check that exactly one plugin provides each of kanban, provider, logger, sandbox and
-   escalation. The bus and the frontend are optional.
+3. Check that exactly one plugin provides each of kanban, logger, sandbox and escalation, and that the
+   providers are those named by `[provider]` and `[[provider_choice]]`. The bus and the frontend are
+   optional, but listeners need the bus. There can be any number of listeners.
 4. Run `Bootstrapper::run_with` under the `[security]` policy.
 5. Only then construct plugins, so nothing opens a file or builds a client before it is verified.
 

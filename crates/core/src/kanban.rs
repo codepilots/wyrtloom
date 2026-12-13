@@ -1,5 +1,6 @@
 use crate::check::Checked;
 use crate::escalation::HumanResponse;
+use crate::messages::{Answered, MessageStore};
 use crate::provider::{Message, MessageRole};
 use crate::types::{ActorId, TaskId, Timestamp};
 use crate::workspace::{normal_path, MAX_FILES};
@@ -91,6 +92,9 @@ pub struct Task {
     /// could go on with now.
     #[serde(default)]
     pub can_continue: bool,
+    /// Which of the host's providers runs it. `None` for the usual one.
+    #[serde(default)]
+    pub provider: Option<String>,
 }
 
 /// Files of a project that a card works on. See `docs/git-and-locks.md`.
@@ -164,6 +168,17 @@ pub struct Proposal {
     /// What a check of that commit found. `None` if checks are off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<Checked>,
+    /// What plugins said about that commit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<Answered>,
+}
+
+impl Proposal {
+    /// Whether a person has to say twice that they want to merge this.
+    pub fn needs_confirmation(&self) -> bool {
+        self.check.as_ref().is_some_and(Checked::needs_confirmation)
+            || self.answers.iter().any(Answered::needs_confirmation)
+    }
 }
 
 pub const MAX_PART_TITLE_BYTES: usize = 200;
@@ -190,6 +205,10 @@ pub struct Part {
     /// Files the part is only shown, within those its parent may see.
     #[serde(default)]
     pub reads: Vec<String>,
+    /// Which provider runs it. `None`: the one of its parent. Never read from a reply:
+    /// a model must not choose one that can do more than it can itself.
+    #[serde(skip)]
+    pub provider: Option<String>,
 }
 
 /// Bounds on a starting card and everything below it, except `max_parts`.
@@ -290,11 +309,26 @@ pub struct Checkpoint {
     pub reply: Option<String>,
     /// LLM calls made so far in this run.
     pub attempts: u32,
+    /// Set while finished work waits for a card that judges it. The run then goes on
+    /// with the judgement, and not with the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished: Option<Finished>,
+    /// How often its finished work was sent back.
+    #[serde(default)]
+    pub sent_back: u32,
+}
+
+/// Work that an agent says is done.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Finished {
+    pub result: String,
+    /// So that its tests need not run again.
+    pub check: Option<Checked>,
 }
 
 impl Checkpoint {
     pub fn new(prompt: &str) -> Self {
-        Self { turns: vec![Message::user(prompt)], reply: None, attempts: 0 }
+        Self { turns: vec![Message::user(prompt)], reply: None, attempts: 0, finished: None, sent_back: 0 }
     }
 
     /// Extend the conversation with the model's blocked reply and the human's
@@ -325,6 +359,8 @@ impl Checkpoint {
             None => {}
         }
         self.attempts = 0;
+        self.finished = None;
+        self.sent_back = 0;
     }
 
     /// Extend the conversation with the results of the parts it asked for. They have
@@ -630,6 +666,22 @@ pub trait KanbanBoard: Send + Sync {
     ) -> Result<(), KanbanError> {
         let _ = (id, actor, guidance);
         Err(KanbanError::Storage("continuing not supported by this board".into()))
+    }
+
+    /// Have `provider` run the card from now on, or the usual one if `None` (added in
+    /// contract v0.7.0). Not while it runs. Whoever calls this checks the name.
+    fn choose_provider(&self, id: TaskId, actor: ActorId, provider: Option<String>) -> Result<(), KanbanError> {
+        let _ = (id, actor, provider);
+        Err(KanbanError::Storage("this board cannot choose a provider".into()))
+    }
+
+    /// Where messages are kept (v0.7.0). `None` if the board cannot, and then plugins
+    /// hear nothing.
+    ///
+    /// A board that can also writes `card.changed` and `work.merged` itself, in the
+    /// transaction that makes the change.
+    fn messages(&self) -> Option<&dyn MessageStore> {
+        None
     }
 
     /// Take back a run that has not started, or stop a card that waits for its

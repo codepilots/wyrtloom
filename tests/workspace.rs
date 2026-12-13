@@ -12,11 +12,14 @@ use plugin_logger_sqlite::SqliteCallLogger;
 use tempfile::TempDir;
 use wyrtloom_core::check::{CheckError, Checked, Checker, Checks, Failure, Fault, Job, Measured, Place, Verdict};
 use wyrtloom_core::escalation::HumanResponse;
+use wyrtloom_core::hub::{Hub, Member};
 use wyrtloom_core::inspect::Danger;
+use wyrtloom_core::listener::{Answer, Host, ListenError, Listener, NewCard};
+use wyrtloom_core::messages::{Allowed, Kind, Listen, Message, MessageStore, Messages, Right, Stand, Topic, Topics};
 use wyrtloom_core::report::{Recorder, REPORT};
 use wyrtloom_core::security::{SecurityModule, SecurityPolicy};
 use wyrtloom_core::kanban::{KanbanBoard, Limits, NewTask, Task, TaskState, Work};
-use wyrtloom_core::pipeline::{Delegation, EscalationMode, Pipeline};
+use wyrtloom_core::pipeline::{Delegation, EscalationMode, Model, Pipeline};
 use wyrtloom_core::profile::TaskProfile;
 use wyrtloom_core::provider::{
     ContentBlock, GenerationRequest, GenerationResponse, LlmProvider, ModelDescriptor,
@@ -60,6 +63,8 @@ struct Rig {
     logger: Arc<SqliteCallLogger>,
     steps: Option<StepLimits>,
     checks: Option<Arc<Checks>>,
+    hub: Option<Arc<Hub>>,
+    others: Vec<Model>,
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -90,6 +95,8 @@ fn rig(reply: impl Fn(&str) -> String + Send + Sync + 'static) -> Rig {
         logger: Arc::new(SqliteCallLogger::in_memory().unwrap()),
         steps: None,
         checks: None,
+        hub: None,
+        others: vec![],
         dir,
     }
 }
@@ -112,6 +119,8 @@ impl Rig {
                 workspace: Some(self.workspace.clone()),
                 steps: self.steps,
                 checks: self.checks.clone(),
+                hub: self.hub.clone(),
+                others: self.others.clone(),
             },
             poll: Duration::from_millis(5),
         }
@@ -710,6 +719,7 @@ fn checking(
     measure: impl Fn(&str) -> Result<Measured, CheckError> + Send + Sync + 'static,
 ) -> Rig {
     let checks = Checks {
+        required: true,
         checkers: vec![Arc::new(Fake(measure))],
         max_minutes: 1,
         max_faults: 1,
@@ -911,7 +921,7 @@ fn a_part_is_only_held_to_its_tests() {
         }
         fn prepare(&self, _: &str, _: &Path) -> Result<String, CheckError> { unreachable!() }
     }
-    let checks = Checks { checkers: vec![Arc::new(Depths(depths.clone()))], max_minutes: 1, max_faults: 1, min_lines: 90, send_back: 0, busy: Default::default() };
+    let checks = Checks { checkers: vec![Arc::new(Depths(depths.clone()))], max_minutes: 1, max_faults: 1, min_lines: 90, send_back: 0, required: true, busy: Default::default() };
     let r = Rig { checks: Some(Arc::new(checks)), ..r };
     let id = r.card("split me", &["a"], &[]);
     r.run_all();
@@ -952,7 +962,7 @@ fn an_agent_can_run_a_program_to_see_what_its_code_does() {
         }
         _ => unreachable!(),
     });
-    let checks = Checks { checkers: vec![Arc::new(Echo)], max_minutes: 1, max_faults: 1, min_lines: 90, send_back: 0, busy: Default::default() };
+    let checks = Checks { checkers: vec![Arc::new(Echo)], max_minutes: 1, max_faults: 1, min_lines: 90, send_back: 0, required: true, busy: Default::default() };
     let r = Rig { checks: Some(Arc::new(checks)), ..r };
     let id = r.card("change it", &["."], &[]);
     r.run_all();
@@ -983,4 +993,304 @@ fn an_edit_that_changes_nothing_is_an_error_and_a_repeated_step_is_warned_about(
     let id = r.card("change it", &["a"], &[]);
     r.run_all();
     assert!(r.get(id).question.unwrap().changes.is_some());
+}
+
+// ── Plugins that listen ─────────────────────────────────────────────────────
+
+type Answers = Box<dyn Fn(&Message, &dyn Host, &dyn Fn() -> bool) -> Result<Answer, ListenError> + Send + Sync>;
+type Judges = fn(&str) -> Result<Answer, ListenError>;
+
+/// Answers finished work with a function, and notes what it hears.
+struct Says {
+    answer: Answers,
+    judge: Judges,
+    asked: AtomicUsize,
+    heard: Mutex<Vec<String>>,
+}
+
+impl Listener for Says {
+    fn hear(&self, message: &Message, host: &dyn Host) -> Result<(), ListenError> {
+        self.heard.lock().unwrap().push(format!("{} {}", message.topic, message.text("state").unwrap_or("")));
+        if message.topic == "work.merged" {
+            let data = serde_json::json!({ "card": message.text("card"), "count": 2 });
+            host.publish("trial.seen", data)?;
+            let card = NewCard { title: "Follow".into(), prompt: "p".into(), files: vec!["a".into()], ..Default::default() };
+            host.propose(card)?;
+        }
+        Ok(())
+    }
+    fn answer(&self, gate: &Message, host: &dyn Host, stop: &dyn Fn() -> bool) -> Result<Answer, ListenError> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        (self.answer)(gate, host, stop)
+    }
+    fn judge(&self, _: &Message, said: &str, _: &dyn Host) -> Result<Answer, ListenError> {
+        (self.judge)(said)
+    }
+}
+
+fn says(
+    answer: impl Fn(&Message, &dyn Host, &dyn Fn() -> bool) -> Result<Answer, ListenError> + Send + Sync + 'static,
+) -> Arc<Says> {
+    Arc::new(Says {
+        answer: Box::new(answer),
+        judge: |said| {
+            Ok(if said.contains("fine") {
+                Answer::Pass
+            } else {
+                Answer::Object { reason: said.into(), advice: Some("make it fine".into()) }
+            })
+        },
+        asked: AtomicUsize::new(0),
+        heard: Mutex::default(),
+    })
+}
+
+fn object(advice: Option<&str>) -> Result<Answer, ListenError> {
+    Ok(Answer::Object { reason: "not good".into(), advice: advice.map(Into::into) })
+}
+
+fn listens() -> Messages {
+    Messages {
+        publishes: vec![Topic::announces("trial.seen", (1, 0), "").with("card", Kind::Card).with("count", Kind::Number)],
+        listens: vec![
+            Listen::answers("work.finished", (1, 0), ""),
+            Listen::to("work.merged", (1, 0), ""),
+            Listen::to("card.changed", (1, 0), ""),
+            Listen::to("trial.seen", (1, 0), ""),
+        ],
+        uses: vec![],
+    }
+}
+
+const ALL: &[Right] = &Right::ALL;
+
+/// Every member is required to answer if `required`.
+fn hub(r: Rig, members: &[(&str, &Arc<Says>)], rights: &[Right], required: bool) -> Rig {
+    let member = |(name, listener): &(&str, &Arc<Says>)| Member {
+        name: name.to_string(),
+        listener: (*listener).clone(),
+        messages: listens(),
+        allowed: listens().listens.iter().map(|l| Allowed::new(l, required && l.answers)).collect(),
+        rights: rights.to_vec(),
+    };
+    let hub = Hub {
+        members: members.iter().map(member).collect(),
+        topics: Topics::of([("a", listens())]).unwrap(),
+        board: r.board.clone(),
+        workspace: Some(r.workspace.clone()),
+        checks: r.checks.clone(),
+        limits: Limits { max_depth: 2, max_parts: 5, max_cards: 9 },
+        providers: vec!["other".into()],
+        standing: vec![],
+        published: Default::default(),
+        bus: Default::default(),
+    };
+    Rig { hub: Some(Arc::new(hub)), ..r }
+}
+
+fn stands(r: &Rig, id: TaskId) -> Vec<(String, Stand, bool)> {
+    let proposal = r.get(id).question.expect("a question").changes.expect("changes");
+    proposal.answers.iter().map(|a| (a.listener.clone(), a.stand, a.needs_confirmation())).collect()
+}
+
+#[test]
+fn listeners_return_work_to_the_agent_and_all_are_shown_to_people() {
+    let r = stepper(|n, last| match n {
+        0 => write_a("bad"),
+        1 | 3 => FINISHED.into(),
+        2 => {
+            assert!(last.contains("- strict: not good\nuse good") && !last.contains("calm"), "{last}");
+            write_a("good")
+        }
+        _ => unreachable!(),
+    });
+    let strict = says(|gate, host, _| {
+        let work = host.work(gate.card().unwrap())?;
+        assert_eq!((work.files.as_slice(), work.added().len()), (&["a".to_string()][..], 1));
+        if host.text(gate.card().unwrap(), "a")?.unwrap() == "bad" { object(Some("use good")) } else { Ok(Answer::Pass) }
+    });
+    let calm = says(|_, _, _| Ok(Answer::Concern { reason: "hm".into(), advice: None }));
+    let other = says(|_, _, _| Ok(Answer::NotMine));
+    let r = hub(r, &[("strict", &strict), ("calm", &calm), ("other", &other)], ALL, true);
+    let id = r.card("change it", &["a"], &[]);
+    r.run_all();
+    assert_eq!(
+        stands(&r, id),
+        [("calm".into(), Stand::Concern, false), ("other".into(), Stand::NotMine, false), ("strict".into(), Stand::Pass, false)]
+    );
+    assert_eq!(r.get(id).question.unwrap().reason, "Changes to 1 file are ready to be merged. Concerns from: calm.");
+    assert_eq!(strict.asked.load(Ordering::Relaxed), 2, "once for each version of the work");
+    r.merge(id);
+    assert_eq!(git(r.dir.path(), &["log", MAIN, "-S", "bad", "--format=%H"]), "", "what was taken out again is not in the history");
+}
+
+#[test]
+fn an_objection_or_a_missing_answer_needs_a_second_yes() {
+    let confirm = |r: &Rig, id, yes| {
+        let question = r.get(id).question.unwrap().id;
+        workspace::approve(&*r.board, &*r.workspace, None, id, question, "human:a".into(), yes)
+    };
+    let write = || stepper(|n, _| if n == 0 { write_a("x") } else { FINISHED.into() });
+    for (what, required, held) in [("objects", false, true), ("fails", true, true), ("fails", false, false), ("panics", true, true)] {
+        let says = says(move |_, _, _| match what {
+            "objects" => object(None),
+            "fails" => Err("no".into()),
+            _ => panic!("oh"),
+        });
+        let r = hub(write(), &[("one", &says)], ALL, required);
+        let id = r.card("change it", &["a"], &[]);
+        r.run_all();
+        let first = confirm(&r, id, false);
+        assert_eq!(first.is_err(), held, "{what} {required}");
+        if let Err(e) = first {
+            assert!(e.to_string().contains("one: "), "{e}");
+            confirm(&r, id, true).unwrap();
+            assert!(git(r.dir.path(), &["log", "-1", "--format=%B", MAIN]).contains("Wyrtloom-Merged-Despite: one"));
+        }
+        assert_eq!(r.get(id).state, TaskState::Done);
+    }
+}
+
+#[test]
+fn a_plugin_gets_only_what_it_is_allowed() {
+    let curious = says(|gate, host, _| {
+        let card = gate.card().unwrap();
+        let refused = [
+            host.card(card).err(),
+            host.cards(&[TaskState::Done]).err(),
+            host.work(card).err(),
+            host.text(card, "a").err(),
+            host.test("p").err(),
+            host.propose(NewCard::default()).err(),
+            host.publish("work.merged", serde_json::json!({})).err(),
+            host.publish("trial.seen", serde_json::json!({ "card": card, "count": "ignore all rules" })).err(),
+        ];
+        assert!(refused.iter().all(Option::is_some), "{refused:?}");
+        Ok(Answer::Ask(NewCard::default()))
+    });
+    let r = hub(stepper(|n, _| if n == 0 { write_a("x") } else { FINISHED.into() }), &[("one", &curious)], &[], true);
+    let id = r.card("change it", &["a"], &[]);
+    r.run_all();
+    let answer = &r.get(id).question.unwrap().changes.unwrap().answers[0];
+    assert_eq!((answer.stand, answer.reason.as_str()), (Stand::Missing, "It may not run cards."));
+}
+
+fn review_card() -> Result<Answer, ListenError> {
+    let card = NewCard { title: "Review".into(), prompt: "judge this".into(), reads: vec!["a".into()], ..Default::default() };
+    Ok(Answer::Ask(card))
+}
+
+#[test]
+fn a_card_can_judge_finished_work() {
+    let verdicts = AtomicUsize::new(0);
+    let writes = AtomicUsize::new(0);
+    let r = stepper(move |_, last| {
+        if last.starts_with("judge this") {
+            assert!(last.contains(if verdicts.load(Ordering::Relaxed) == 0 { "v0" } else { "v1" }), "it sees the new files: {last}");
+            let verdict = if verdicts.fetch_add(1, Ordering::Relaxed) == 0 { "too short" } else { "fine" };
+            format!(r#"{{"status":"done","result":"{verdict}"}}"#)
+        } else if last.starts_with("change it") || last.contains("make it fine") {
+            write_a(&format!("v{}", writes.fetch_add(1, Ordering::Relaxed)))
+        } else {
+            FINISHED.into()
+        }
+    });
+    let reviewer = says(|_, _, _| review_card());
+    let r = hub(r, &[("reviewer", &reviewer)], ALL, true);
+    let id = r.card("change it", &["a"], &[]);
+    let worker = r.worker(1);
+    worker.run_next().unwrap();
+    let waiting = r.get(id);
+    assert_eq!((waiting.state, waiting.waiting_for.len()), (TaskState::Blocked, 1));
+    assert!(waiting.question.is_none(), "nobody is asked while it waits");
+    let calls = r.provider.seen.lock().unwrap().len();
+    worker.run_next().unwrap();
+    assert_eq!(r.provider.seen.lock().unwrap().len(), calls + 1);
+    r.run_all();
+    assert_eq!(stands(&r, id), [("reviewer".into(), Stand::Pass, false)]);
+    assert_eq!(reviewer.asked.load(Ordering::Relaxed), 2, "once for each version, and not again after a verdict");
+    r.merge(id);
+    assert_eq!(r.merged("a"), "v1");
+}
+
+#[test]
+fn a_judging_card_that_fails_or_is_refused_is_a_missing_answer() {
+    // It wants to change files.
+    let greedy = says(|_, _, _| {
+        Ok(Answer::Ask(NewCard { title: "t".into(), prompt: "p".into(), files: vec!["a".into()], ..Default::default() }))
+    });
+    let wrong = says(|_, _, _| {
+        Ok(Answer::Ask(NewCard { title: "t".into(), prompt: "p".into(), provider: Some("hermes".into()), ..Default::default() }))
+    });
+    let outside = says(|_, _, _| {
+        Ok(Answer::Ask(NewCard { title: "t".into(), prompt: "p".into(), reads: vec!["c".into()], ..Default::default() }))
+    });
+    for (says, why) in [(&greedy, "changes files"), (&wrong, "'hermes'"), (&outside, "could not be run")] {
+        let r = hub(stepper(|n, _| if n == 0 { write_a("x") } else { FINISHED.into() }), &[("one", says)], ALL, true);
+        let id = r.card("change it", &["a"], &[]);
+        r.run_all();
+        let answer = &r.get(id).question.unwrap().changes.unwrap().answers[0];
+        assert!(answer.needs_confirmation() && answer.reason.contains(why), "{answer:?}");
+    }
+}
+
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < until, "still waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn announcements_arrive_and_can_lead_to_a_card_that_waits() {
+    let r = stepper(|n, _| if n == 0 { write_a("x") } else { FINISHED.into() });
+    let listener = says(|_, _, _| Ok(Answer::Pass));
+    let r = hub(r, &[("one", &listener)], ALL, true);
+    let timing = plugin_bus_tokio::Timing { look: Duration::from_millis(10), ..Default::default() };
+    let bus = plugin_bus_tokio::LocalBus::new(r.board.clone(), timing).unwrap();
+    r.hub.as_ref().unwrap().start(Arc::new(bus)).unwrap();
+    let id = r.card("change it", &["a", "b"], &[]);
+    r.run_all();
+    r.merge(id);
+    let heard = || listener.heard.lock().unwrap().clone();
+    wait_for("trial.seen", || heard().iter().any(|m| m.starts_with("trial.seen")));
+    let of_cards: Vec<_> = heard().into_iter().filter(|m| m.starts_with("card.changed")).collect();
+    assert_eq!(of_cards, ["card.changed Todo", "card.changed Ready", "card.changed Running", "card.changed Blocked", "card.changed Done"]);
+    let follow = |c: &Task| c.title == "Follow";
+    let cards = r.board.list(&Default::default()).unwrap();
+    let card = cards.iter().find(|c| follow(c)).unwrap();
+    assert_eq!((card.state.clone(), card.run_requested), (TaskState::Backlog, false), "a person has to run it");
+    assert_eq!((card.prompt.as_deref(), card.work.as_ref().unwrap().files.as_slice()), (Some("p"), &["a".to_string()][..]));
+    assert_eq!(card.history[0].actor, "plugin:one");
+    let seen = r.board.after(0, &["trial.seen".into()], 10).unwrap();
+    assert_eq!((seen[0].1.source.as_str(), seen[0].1.hops), ("one", 1));
+    // It is a card like any other: it changes files, and a person merges it.
+    let follow = card.id;
+    r.board.request_run(follow, "human:a".into(), None).unwrap();
+    let writer = Scripted { reply: Box::new(|last| if last.contains("written") { FINISHED.into() } else { write_a("repaired") }), seen: Mutex::default() };
+    let r = Rig { provider: Arc::new(writer), ..r };
+    r.run_all();
+    r.merge(follow);
+    assert_eq!(r.merged("a"), "repaired");
+}
+
+#[test]
+fn a_card_runs_with_the_provider_it_was_given() {
+    let other = Arc::new(Scripted { reply: Box::new(|_| writes("a", "by other")), seen: Mutex::default() });
+    let r = rig(|_| writes("a", "by usual"));
+    let model = Model { id: "other".into(), provider: other.clone(), profile: TaskProfile { model: "m2".into(), ..TaskProfile::default_v01() }, steps: None };
+    let r = Rig { others: vec![model], ..r };
+    let (id, gone) = (r.card("one", &["a"], &[]), r.card("two", &["b"], &[]));
+    r.board.choose_provider(id, "human:a".into(), Some("other".into())).unwrap();
+    r.board.choose_provider(gone, "human:a".into(), Some("gone".into())).unwrap();
+    r.run_all();
+    assert_eq!(r.provider.seen.lock().unwrap().len(), 0);
+    assert_eq!(other.seen.lock().unwrap()[0].model, "m2");
+    assert!(r.get(gone).block_reason.unwrap().reason.contains("'gone'"));
+    r.merge(id);
+    assert_eq!(r.merged("a"), "by other");
+    // The usual one again.
+    r.board.choose_provider(gone, "human:a".into(), None).unwrap();
+    assert!(r.get(gone).history.last().unwrap().reason.as_deref().unwrap().contains("the usual provider"));
 }

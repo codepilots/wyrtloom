@@ -2,15 +2,17 @@
 //! `wyrtloom_core::settings`. Design and security review: `docs/settings.md`.
 
 use std::collections::BTreeSet;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, ensure, Result};
 use serde_json::Value;
 use wyrtloom_config::sections::{self, plugin_values, SECTIONS};
 use wyrtloom_config::{Config, PluginEntry, SecuritySection};
+use wyrtloom_core::bus::MessageBus;
+use wyrtloom_core::messages::{self, in_words as version, listening, Allowed, Listen, ListenInfo, Listening};
 use wyrtloom_core::plugin::Capability;
 use wyrtloom_core::settings::{Change, Group, Overview, PluginGroup, SettingsError, SettingsStore, Values};
-use wyrtloom_core::workspace::Workspace;
+use wyrtloom_core::workspace::{mark_invisible, Workspace};
 
 use crate::plugins::{self, allows, catalog, needs, policy_of, Known, Mode, Wiring};
 
@@ -18,14 +20,16 @@ pub struct HostSettings {
     /// What this process started with.
     running: Config,
     path: String,
+    /// For what goes wrong with the plugins that run.
+    bus: Option<Arc<dyn MessageBus>>,
     /// Held while a change is made, and while a project is prepared.
     changing: Mutex<()>,
     preparing: Mutex<()>,
 }
 
 impl HostSettings {
-    pub fn new(running: Config, path: String) -> Self {
-        Self { running, path, changing: Mutex::new(()), preparing: Mutex::new(()) }
+    pub fn new(running: Config, path: String, bus: Option<Arc<dyn MessageBus>>) -> Self {
+        Self { running, path, bus, changing: Mutex::new(()), preparing: Mutex::new(()) }
     }
 
     fn load(&self) -> Result<(String, Config), SettingsError> {
@@ -45,6 +49,7 @@ impl SettingsStore for HostSettings {
     fn overview(&self) -> Result<Overview, SettingsError> {
         let (_, cfg) = self.load()?;
         let wiring = self.wiring(&cfg);
+        let topics = plugins::topics(&cfg).map_err(refused)?;
         let is_set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
         let sections = SECTIONS.iter().filter_map(|id| {
             let described = sections::describe(id)?;
@@ -54,6 +59,16 @@ impl SettingsStore for HostSettings {
             }
             Some(Group { id: id.to_string(), schema: described.schema(), values })
         });
+        let status = self.bus.as_ref().map(|b| b.status()).unwrap_or_default();
+        let trouble = |name: &str| {
+            let s = status.iter().find(|s| s.name == name)?;
+            let skipped = if s.skipped > 0 { format!(" It has missed {} message(s) since the start.", s.skipped) } else { String::new() };
+            match &s.failing {
+                // A plugin's own words.
+                Some(why) => Some(format!("It failed on a message: {}.{skipped}", mark_invisible(why).trim_end_matches('.'))),
+                None => (s.skipped > 0).then(|| skipped.trim().to_string()),
+            }
+        };
         let plugins = catalog().into_iter().map(|known| {
             let entry = entry_of(&cfg, &known);
             let needs = needs(&entry, &wiring);
@@ -67,12 +82,30 @@ impl SettingsStore for HostSettings {
                 contract: known.contract.into(),
                 version: known.entry.manifest.version.to_string(),
                 enabled: entry.enabled,
-                permissions: needs.unwrap_or_default().iter().map(in_words).collect(),
+                trouble: trouble(&entry.manifest.name),
+                permissions: (needs.unwrap_or_default().iter().map(in_words))
+                    .chain(known.messages.uses.iter().map(|r| r.in_words().into()))
+                    .collect(),
+                publishes: known.messages.publishes.iter().map(Into::into).collect(),
+                listens: known
+                    .messages
+                    .listens
+                    .iter()
+                    .map(|l| ListenInfo {
+                        topic: l.topic.into(),
+                        version: version(l.version),
+                        about: l.about.into(),
+                        answers: l.answers,
+                        state: listening(l, &entry.listens),
+                        problem: topics.problem(l),
+                    })
+                    .collect(),
             }
         });
         Ok(Overview {
             sections: sections.collect(),
             plugins: plugins.collect(),
+            publishes: messages::core().publishes.iter().map(Into::into).collect(),
             // Projects are changed while the host runs.
             restart_needed: Config { projects: vec![], ..cfg.clone() }
                 != Config { projects: vec![], ..self.running.clone() },
@@ -188,7 +221,13 @@ fn plan(text: &str, old: &Config, change: &Change, wiring: impl Fn(&Config) -> W
             }
             p.done.push(format!("turned {name} {}", if entry.enabled { "on" } else { "off" }));
         }
+        change_listeners(known, &was, &mut entry, &change.listens, &mut p)?;
         if entry.enabled && !was.enabled {
+            for right in &known.messages.uses {
+                p.questions.insert(format!("Let {name} {}.", right.in_words()));
+            }
+            // All that was asked, and nothing from an earlier version.
+            entry.may = known.messages.uses.clone();
             for need in needs(&entry, &wiring_now)? {
                 p.questions.insert(format!("Let {name} {}.", in_words(&need)));
                 if !allows(policy_of(&entry.manifest.capabilities), &need) {
@@ -232,6 +271,60 @@ fn plan(text: &str, old: &Config, change: &Change, wiring: impl Fn(&Config) -> W
         plugins::could_boot(&new, &wiring(&new))?;
     }
     Ok(p)
+}
+
+/// Let the plugin listen as `changes` say, and otherwise to all it wants when it is turned
+/// on. What gives it more, or takes away protection, is asked about.
+fn change_listeners(
+    known: &Known,
+    was: &PluginEntry,
+    entry: &mut PluginEntry,
+    changes: &std::collections::BTreeMap<String, Listening>,
+    p: &mut Planned,
+) -> Result<()> {
+    let name = &entry.manifest.name;
+    let wanted = &known.messages.listens;
+    if let Some(topic) = changes.keys().find(|t| !wanted.iter().any(|l| l.topic == *t)) {
+        return Err(anyhow!("{name} does not listen for '{topic}'"));
+    }
+    let (turned_on, turned_off) = (entry.enabled && !was.enabled, was.enabled && !entry.enabled);
+    for listen in wanted {
+        let Listen { topic, about, answers, .. } = listen;
+        let before = listening(listen, &was.listens);
+        let after = match changes.get(*topic) {
+            Some(to) => *to,
+            // Protection that a person did not choose to do without is kept.
+            None if turned_on && before == Listening::Off => {
+                if *answers { Listening::Required } else { Listening::On }
+            }
+            None => before,
+        };
+        if after == Listening::Required && !answers {
+            return Err(anyhow!("{name} gives no answer to {topic}, so it cannot be required"));
+        }
+        if after != before {
+            entry.listens.retain(|a| a.topic != *topic);
+            if after != Listening::Off {
+                entry.listens.push(Allowed::new(listen, after == Listening::Required));
+            }
+            p.done.push(match after {
+                Listening::Off => format!("{name} no longer listens for {topic}"),
+                Listening::On => format!("let {name} listen for {topic}"),
+                Listening::Required => format!("let {name} listen for {topic}, and made its answer required"),
+            });
+        }
+        if after != Listening::Off && (before == Listening::Off || turned_on) {
+            let may = if *answers { " and hold work back" } else { "" };
+            p.questions.insert(format!("Let {name} listen for {topic}{may}. {about}"));
+        } else if before == Listening::Required && was.enabled {
+            if after == Listening::Off || turned_off {
+                p.questions.insert(format!("Do without the answer of {name} to {topic}. {about}"));
+            } else if after == Listening::On {
+                p.questions.insert(format!("Let work go on if {name} does not answer {topic}, where the checkpoint allows it."));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// See to it that a plugin provides `contract`, if there is no choice about which.
@@ -363,7 +456,7 @@ mod tests {
                 .replace("file_write_prefixes = [\".\"]", &format!("file_write_prefixes = [\".\", {:?}]", dir.0));
             std::fs::write(&path, &text).unwrap();
             let cfg = wyrtloom_config::from_str(&text).unwrap();
-            Self { store: HostSettings::new(cfg, path.to_str().unwrap().into()), _dir: dir }
+            Self { store: HostSettings::new(cfg, path.to_str().unwrap().into(), None), _dir: dir }
         }
 
         fn text(&self) -> String {
@@ -404,6 +497,7 @@ mod tests {
 
         let asked = t.agree(json!({ "sections": { "check": { "enabled": true, "min_lines": 80 }, "agent": { "max_steps": 20 } } }));
         assert_eq!(asked, [
+            "Let wyrtloom-check-python listen for work.finished and hold work back. Runs the project's tests on the work.",
             "Let wyrtloom-check-python run code that agents wrote, in a sandbox without network or access to your files.",
             "Let wyrtloom-check-python write files in ./check-data.",
             "Let wyrtloom-workspace-git run Git in your projects.",
@@ -420,8 +514,7 @@ mod tests {
         // Off again, with what it needed.
         t.refused(json!({ "plugins": { "wyrtloom-check-python": { "enabled": false } } }), "[check] needs");
         let off = json!({ "sections": { "check": { "enabled": false } }, "plugins": { "wyrtloom-check-python": { "enabled": false } } });
-        let done = t.store.change(&change(off)).unwrap();
-        assert!(done.iter().any(|d| d.starts_with("no longer allowed plugins to run code")), "{done:?}");
+        assert_eq!(t.agree(off), ["Do without the answer of wyrtloom-check-python to work.finished. Runs the project's tests on the work."]);
         let cfg = wyrtloom_config::from_str(&t.text()).unwrap();
         assert!(!cfg.security.allow_sandboxed_run && cfg.security.allow_git);
     }
@@ -458,7 +551,8 @@ mod tests {
         let on = |name: &str, on: bool| json!({ "plugins": { name: { "enabled": on } } });
         t.refused(on("wyrtloom-dashboard-api", false), "the page you are looking at");
         t.refused(on("plugin-kanban-sqlite", false), "cannot run without it");
-        t.refused(on("wyrtloom-provider-nous", true), "Another plugin does this");
+        t.refused(on("wyrtloom-provider-nous", true), "no [[provider_choice]] names it");
+        t.refused(on("plugin-provider-ollama", false), "cannot run without it");
         t.refused(on("evil", true), "no plugin 'evil'");
         t.refused(json!({ "sections": { "security": { "allow_shell": true } } }), "no section 'security'");
         t.refused(json!({ "sections": { "provider": { "base_url": "https://elsewhere.example" } } }), "only be changed in the config file");
@@ -468,8 +562,56 @@ mod tests {
     }
 
     #[test]
+    fn listeners_are_shown_and_agreed_to() {
+        const PYTHON: &str = "wyrtloom-check-python";
+        let t = Trial::new(SHIPPED);
+        let set = |to: &str| json!({ "plugins": { PYTHON: { "listens": { "work.finished": to } } } });
+        let state = || {
+            let shown = t.store.overview().unwrap().plugins;
+            let python = shown.into_iter().find(|p| p.group.id == PYTHON).unwrap();
+            assert_eq!((python.listens.len(), &python.listens[0].problem), (1, &None));
+            python.listens[0].state
+        };
+        t.agree(json!({ "plugins": { PYTHON: { "enabled": true } } }));
+        assert_eq!(state(), Listening::Required);
+        let cfg = || wyrtloom_config::from_str(&t.text()).unwrap();
+        assert!(plugins::notes(&cfg()).unwrap().is_empty());
+
+        assert_eq!(t.agree(set("on")).len(), 1);
+        assert_eq!(state(), Listening::On);
+        // More protection is not asked about.
+        t.store.change(&change(set("required"))).unwrap();
+        assert!(t.agree(set("off"))[0].starts_with("Do without the answer"));
+        assert_eq!(state(), Listening::Off);
+        assert!(plugins::notes(&cfg()).unwrap()[0].contains("would like to listen for work.finished"));
+        assert!(t.agree(set("required"))[0].contains("hold work back"));
+        assert_eq!(t.store.change(&change(set("required"))).unwrap(), Vec::<String>::new());
+
+        t.refused(json!({ "plugins": { PYTHON: { "listens": { "work.merged": "on" } } } }), "does not listen for 'work.merged'");
+        let core: Vec<_> = t.store.overview().unwrap().publishes.into_iter().map(|p| p.topic).collect();
+        assert_eq!(core, ["card.changed", "work.finished", "work.merged"]);
+    }
+
+    #[test]
     fn passwords_in_addresses_are_not_shown() {
         assert_eq!(without_credentials("https://me:secret@a.example/v1"), "https://a.example/v1");
         assert_eq!(without_credentials("http://localhost:11434"), "http://localhost:11434");
+    }
+
+    #[test]
+    fn a_plugin_is_told_what_it_may_do_when_it_is_turned_on() {
+        const REVIEW: &str = "wyrtloom-review-tests";
+        let t = Trial::new(SHIPPED);
+        let asked = t.agree(json!({ "plugins": { REVIEW: { "enabled": true } } }));
+        assert!(asked.iter().any(|q| q.contains("costs model calls")) && asked.iter().any(|q| q.contains("hold work back")), "{asked:?}");
+        let cfg = wyrtloom_config::from_str(&t.text()).unwrap();
+        let entry = cfg.plugins.iter().find(|p| p.manifest.name == REVIEW).unwrap();
+        assert_eq!(entry.may, (messages::Right::ALL.iter().copied()).filter(|r| ["cards", "work", "ask"].contains(&json!(r).as_str().unwrap())).collect::<Vec<_>>());
+        assert!(plugins::notes(&cfg).unwrap().is_empty());
+        // The config file can allow less, and then says so.
+        let less = t.text().replace("\"ask\"", "").replace("\"work\", ]", "\"work\"]");
+        assert!(plugins::notes(&wyrtloom_config::from_str(&less).unwrap()).unwrap()[0].contains("costs model calls"));
+        let shown = t.store.overview().unwrap().plugins.into_iter().find(|p| p.group.id == REVIEW).unwrap();
+        assert!(shown.permissions.iter().any(|p| p.contains("read cards")));
     }
 }

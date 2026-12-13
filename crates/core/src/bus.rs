@@ -1,108 +1,52 @@
-use crate::types::Topic;
-use serde::{Deserialize, Serialize};
+//! Contract for what carries announcements from a [`MessageStore`](crate::messages::MessageStore)
+//! to the plugins that listen. It decides nothing about who may listen or publish: the
+//! [`Hub`](crate::hub::Hub) has done that. See `docs/plugin-messages.md`.
+
+use crate::messages::Message;
+use std::sync::Arc;
 use thiserror::Error;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Event {
-    pub topic: Topic,
-    pub payload: serde_json::Value,
-}
-
-impl Event {
-    pub fn new(topic: impl Into<Topic>, payload: serde_json::Value) -> Self {
-        Self { topic: topic.into(), payload }
-    }
-}
-
-#[derive(Error, Debug)]
+#[derive(Error, Debug, PartialEq, Eq)]
 pub enum BusError {
-    #[error("publish failed: {0}")]
-    PublishFailed(String),
-    #[error("no subscribers for topic: {0}")]
-    NoSubscribers(String),
+    #[error("the message could not be kept: {0}")]
+    Store(String),
+    #[error("'{0}' listens already")]
+    Twice(String),
 }
 
-/// Full message-bus interface contract.  The in-process Tokio implementation
-/// satisfies this in v0.1.
+/// What is called with each message. An error means: try again later.
+pub type Hear = Arc<dyn Fn(&Message) -> Result<(), String> + Send + Sync>;
+
+pub struct Subscription {
+    /// Names the listener, also after a restart.
+    pub name: String,
+    pub topics: Vec<String>,
+    pub hear: Hear,
+}
+
+/// How a listener is doing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Status {
+    pub name: String,
+    /// Why the last message could not be dealt with. `None` if it could.
+    pub failing: Option<String>,
+    /// Messages given up on since the start.
+    pub skipped: u64,
+}
+
+/// Implementations must:
+///
+/// - keep a message before `publish` returns, and deliver it even if the program stops
+///   in between,
+/// - give each listener its messages in order, at least once, and go on after a restart
+///   where it was. A new listener begins with what happens from then on,
+/// - keep listeners apart: one that is slow, fails or panics holds up no other, and
+/// - give up on a message after a few attempts, and say so in [`status`](Self::status).
 pub trait MessageBus: Send + Sync {
-    fn publish(&self, event: Event) -> Result<(), BusError>;
-    fn subscribe(&self, topic: Topic) -> tokio::sync::broadcast::Receiver<Event>;
-}
+    fn publish(&self, message: &Message) -> Result<(), BusError>;
 
-// ---------------------------------------------------------------------------
-// Bootstrap primitive — a minimal synchronous bus that exists before any
-// plugin loads.  Solves the chicken-and-egg: you cannot load a bus *plugin*
-// until something can already carry the "loaded" signal.
-// ---------------------------------------------------------------------------
+    /// Deliver to this listener from now on, on a thread of its own.
+    fn subscribe(&self, subscription: Subscription) -> Result<(), BusError>;
 
-#[derive(Clone)]
-pub struct BootstrapBus {
-    sender: tokio::sync::broadcast::Sender<Event>,
-}
-
-impl BootstrapBus {
-    pub fn new() -> Self {
-        let (sender, _) = tokio::sync::broadcast::channel(256);
-        Self { sender }
-    }
-}
-
-impl Default for BootstrapBus {
-    fn default() -> Self { Self::new() }
-}
-
-impl MessageBus for BootstrapBus {
-    fn publish(&self, event: Event) -> Result<(), BusError> {
-        // Ignore send errors when there are no active subscribers — that is
-        // expected during early bootstrap before anything has subscribed.
-        let _ = self.sender.send(event);
-        Ok(())
-    }
-
-    fn subscribe(&self, _topic: Topic) -> tokio::sync::broadcast::Receiver<Event> {
-        self.sender.subscribe()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn bootstrap_bus_publish_subscribe_round_trip() {
-        let bus = BootstrapBus::new();
-        let mut rx = bus.subscribe("test.topic".into());
-
-        bus.publish(Event::new("test.topic", serde_json::json!({"val": 42})))
-            .expect("publish must succeed");
-
-        let received = rx.try_recv().expect("event must be available");
-        assert_eq!(received.topic, "test.topic");
-        assert_eq!(received.payload["val"], 42);
-    }
-
-    #[tokio::test]
-    async fn bootstrap_bus_publish_with_no_subscribers_succeeds() {
-        let bus = BootstrapBus::new();
-        // No subscriber — must still succeed (not error).
-        let result = bus.publish(Event::new("lonely.topic", serde_json::json!({})));
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn bootstrap_bus_exists_before_any_plugin_loads() {
-        // Simply constructing the bus proves the bootstrap primitive
-        // does not require any plugin infrastructure.
-        let _bus = BootstrapBus::new();
-    }
-
-    #[tokio::test]
-    async fn event_payload_conforms_to_registered_shape() {
-        let bus = BootstrapBus::new();
-        let mut rx = bus.subscribe("boot".into());
-        let payload = serde_json::json!({ "stage": "security", "ok": true });
-        bus.publish(Event::new("boot", payload.clone())).unwrap();
-        let e = rx.try_recv().unwrap();
-        assert_eq!(e.payload["stage"], "security");
-    }
+    fn status(&self) -> Vec<Status>;
 }

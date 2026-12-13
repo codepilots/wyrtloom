@@ -131,6 +131,8 @@ fn rig(
             workspace: None,
             steps: None,
             checks: None,
+            hub: None,
+            others: vec![],
         },
     }
 }

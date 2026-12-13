@@ -8,14 +8,15 @@
 ///         instead of silently substituting defaults.
 ///   022 – Raw rusqlite error strings are mapped to opaque categories before
 ///         being wrapped in KanbanError::Storage.
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 use wyrtloom_core::escalation::HumanResponse;
 use wyrtloom_core::kanban::{
-    check_guidance, is_legal_transition, BlockReason, BlockedBy, Checkpoint, KanbanBoard, KanbanError, NewTask,
+    check_guidance, is_legal_transition, BlockReason, BlockedBy, Checkpoint, KanbanBoard, KanbanError, Limits, NewTask,
     Part, PartResult, Plan, Question, StateChange, Task, TaskQuery, TaskState, Work,
 };
+use wyrtloom_core::messages::{Message, MessageStore, Saved};
 use wyrtloom_core::storage::validate_db_path;
 use wyrtloom_core::types::{ActorId, TaskId, Timestamp};
 use wyrtloom_core::workspace::{covers, overlap};
@@ -75,6 +76,31 @@ impl SqliteKanbanBoard {
                 id    TEXT PRIMARY KEY,
                 calls INTEGER NOT NULL DEFAULT 0,
                 cards INTEGER NOT NULL DEFAULT 0
+            );
+            -- What plugins are told. `seq` only grows, also after deletions.
+            CREATE TABLE IF NOT EXISTS messages (
+                seq   INTEGER PRIMARY KEY AUTOINCREMENT,
+                topic TEXT NOT NULL,
+                at    TEXT NOT NULL,
+                json  TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS messages_by_topic ON messages (topic, seq);
+            CREATE TABLE IF NOT EXISTS positions (
+                listener TEXT PRIMARY KEY,
+                seq      INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS answers (
+                card     TEXT NOT NULL,
+                commit_id TEXT NOT NULL,
+                listener TEXT NOT NULL,
+                json     TEXT NOT NULL,
+                PRIMARY KEY (card, commit_id, listener)
+            );
+            -- So that a message which comes twice does not make two cards.
+            CREATE TABLE IF NOT EXISTS follow_ups (
+                key  TEXT PRIMARY KEY,
+                card TEXT NOT NULL,
+                at   TEXT NOT NULL
             );",
         )?;
         // Columns added after the first release, for boards created before them.
@@ -99,6 +125,7 @@ impl SqliteKanbanBoard {
             ("stopping", "INTEGER NOT NULL DEFAULT 0"),
             // The last conversation. Moves clear `checkpoint`, but not this.
             ("kept", "TEXT"),
+            ("provider", "TEXT"),
         ] {
             let exists: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name = ?1)",
@@ -561,13 +588,177 @@ impl KanbanBoard for SqliteKanbanBoard {
                 "UPDATE tasks SET result = ?1 WHERE id = ?2",
                 params![changes.result, id.to_string()],
             )?;
+            if let Some(work) = work_of(conn, id)? {
+                post(conn, &Message::work_merged(id, &work.project, &changes.commit))?;
+            }
             after_done(conn, id)
         })
+    }
+
+    fn choose_provider(&self, id: TaskId, actor: ActorId, provider: Option<String>) -> Result<(), KanbanError> {
+        self.in_transaction(|conn| {
+            let task = get_inner(conn, id)?;
+            if task.provider == provider {
+                return Ok(());
+            }
+            // A claimed card is about to run.
+            if task.state == TaskState::Running || (task.state == TaskState::Ready && task.actor.is_some()) {
+                return Err(KanbanError::InvalidAnswer("the card is running"));
+            }
+            exec(conn, "UPDATE tasks SET provider = ?1 WHERE id = ?2", params![provider, id.to_string()])?;
+            let note = format!("to be run by {}", provider.as_deref().unwrap_or("the usual provider"));
+            record(conn, id, &task.state, &task.state, actor, Some(note))
+        })
+    }
+
+    fn messages(&self) -> Option<&dyn MessageStore> {
+        Some(self)
     }
 
     fn checkpoint(&self, id: TaskId) -> Result<Option<Checkpoint>, KanbanError> {
         checkpoint_inner(&*self.lock()?, id)
     }
+}
+
+impl MessageStore for SqliteKanbanBoard {
+    fn post(&self, message: &Message) -> Result<(), KanbanError> {
+        post(&*self.lock()?, message)
+    }
+
+    fn newest(&self) -> Result<i64, KanbanError> {
+        // Not from the messages, as the last may have been deleted.
+        self.lock()?
+            .query_row("SELECT seq FROM sqlite_sequence WHERE name = 'messages'", [], |r| r.get(0))
+            .optional()
+            .map(Option::unwrap_or_default)
+            .map_err(messages_failed)
+    }
+
+    fn after(&self, after: i64, topics: &[String], limit: usize) -> Result<Vec<(i64, Message)>, KanbanError> {
+        let conn = self.lock()?;
+        let mut found: Vec<(i64, String)> = vec![];
+        for topic in topics {
+            let mut stmt = conn
+                .prepare_cached("SELECT seq, json FROM messages WHERE topic = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3")
+                .map_err(messages_failed)?;
+            let rows = stmt
+                .query_map(params![topic, after, limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(messages_failed)?;
+            for row in rows {
+                found.push(row.map_err(messages_failed)?);
+            }
+        }
+        found.sort_unstable_by_key(|(seq, _)| *seq);
+        // One of two topics of the same name.
+        found.dedup_by_key(|(seq, _)| *seq);
+        found.truncate(limit);
+        let read = |(seq, json): (i64, String)| serde_json::from_str(&json).map(|m| (seq, m));
+        found
+            .into_iter()
+            .map(|row| read(row).map_err(|_| KanbanError::Storage("integrity error: malformed message".into())))
+            .collect()
+    }
+
+    fn position(&self, listener: &str) -> Result<Option<i64>, KanbanError> {
+        self.lock()?
+            .query_row("SELECT seq FROM positions WHERE listener = ?1", [listener], |r| r.get(0))
+            .optional()
+            .map_err(messages_failed)
+    }
+
+    fn set_position(&self, listener: &str, done: i64) -> Result<(), KanbanError> {
+        exec(
+            &*self.lock()?,
+            "INSERT INTO positions (listener, seq) VALUES (?1, ?2) ON CONFLICT (listener) DO UPDATE SET seq = ?2",
+            params![listener, done],
+        )
+        .map(|_| ())
+    }
+
+    fn forget(&self, before: &Timestamp) -> Result<usize, KanbanError> {
+        self.in_transaction(|conn| {
+            let before = before.0.to_rfc3339();
+            exec(conn, "DELETE FROM follow_ups WHERE at < ?1", params![before])?;
+            exec(
+                conn,
+                "DELETE FROM answers WHERE card NOT IN (SELECT id FROM tasks WHERE state NOT IN ('Done', 'Archived'))",
+                [],
+            )?;
+            exec(conn, "DELETE FROM messages WHERE at < ?1", params![before])
+        })
+    }
+
+    fn answers(&self, card: TaskId, commit: &str) -> Result<Vec<(String, Saved)>, KanbanError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT listener, json FROM answers WHERE card = ?1 AND commit_id = ?2 ORDER BY listener")
+            .map_err(messages_failed)?;
+        let rows = stmt
+            .query_map(params![card.to_string(), commit], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))
+            .map_err(messages_failed)?;
+        rows.map(|row| {
+            let (listener, json) = row.map_err(messages_failed)?;
+            let saved = serde_json::from_str(&json);
+            Ok((listener, saved.map_err(|_| KanbanError::Storage("integrity error: malformed answer".into()))?))
+        })
+        .collect()
+    }
+
+    fn save_answer(&self, card: TaskId, commit: &str, listener: &str, answer: &Saved) -> Result<(), KanbanError> {
+        exec(
+            &*self.lock()?,
+            "INSERT OR REPLACE INTO answers (card, commit_id, listener, json) VALUES (?1, ?2, ?3, ?4)",
+            params![card.to_string(), commit, listener, to_json(answer)?],
+        )
+        .map(|_| ())
+    }
+
+    fn follow_up(
+        &self,
+        key: &str,
+        cause: TaskId,
+        card: &Part,
+        limits: &Limits,
+        actor: ActorId,
+    ) -> Result<TaskId, KanbanError> {
+        self.in_transaction(|conn| {
+            let made: Option<String> = conn
+                .query_row("SELECT card FROM follow_ups WHERE key = ?1", [key], |r| r.get(0))
+                .optional()
+                .map_err(messages_failed)?;
+            if let Some(made) = made {
+                return parse_id(&made);
+            }
+            let plan = Plan { parts: vec![card.clone()], limits: *limits };
+            let tree = check_limits(conn, cause, &plan)?;
+            let depth = links(conn, cause)?.depth + 1;
+            let id = insert_part(conn, cause, card)?;
+            exec(
+                conn,
+                "UPDATE tasks SET prompt = ?1, depth = ?2, tree = ?3 WHERE id = ?4",
+                params![card.prompt, depth, tree, id.to_string()],
+            )?;
+            exec(conn, "UPDATE trees SET cards = cards + 1 WHERE id = ?1", params![tree])?;
+            let now = Timestamp::now().0.to_rfc3339();
+            exec(conn, "INSERT INTO follow_ups (key, card, at) VALUES (?1, ?2, ?3)", params![key, id.to_string(), now])?;
+            let note = format!("follows from card {cause}");
+            record(conn, id, &TaskState::Backlog, &TaskState::Backlog, actor, Some(note))?;
+            Ok(id)
+        })
+    }
+}
+
+fn messages_failed(e: rusqlite::Error) -> KanbanError {
+    KanbanError::Storage(format!("messages (code {})", sqlite_code(&e)))
+}
+
+fn post(conn: &Connection, message: &Message) -> Result<(), KanbanError> {
+    exec(
+        conn,
+        "INSERT INTO messages (topic, at, json) VALUES (?1, ?2, ?3)",
+        params![message.topic, message.at.0.to_rfc3339(), to_json(message)?],
+    )
+    .map(|_| ())
 }
 
 /// The note and result of a card that a person skipped.
@@ -756,11 +947,17 @@ fn normalized(prompt: &str) -> String {
 
 /// Check a plan for card `id` against every limit, and return the card's tree.
 fn check_plan(conn: &Connection, id: TaskId, plan: &Plan) -> Result<String, KanbanError> {
-    plan.check()?;
     let card = links(conn, id)?;
     if card.split.is_some() && !is_awaited(conn, &card)? {
         return Err(KanbanError::PlanRefused("the card it belongs to was cancelled or has moved on"));
     }
+    check_limits(conn, id, plan)
+}
+
+/// Check cards that are to come below `id` against the limits, and return its tree.
+fn check_limits(conn: &Connection, id: TaskId, plan: &Plan) -> Result<String, KanbanError> {
+    plan.check()?;
+    let card = links(conn, id)?;
     if card.depth >= plan.limits.max_depth {
         return Err(KanbanError::PlanRefused("the card is already at the greatest depth allowed"));
     }
@@ -799,23 +996,9 @@ fn split(
     let tree = check_plan(conn, id, plan)?;
     let depth = links(conn, id)?.depth + 1;
     let split = Uuid::new_v4().to_string();
-    let parent_work = work_of(conn, id)?;
     let mut children = vec![];
     for part in &plan.parts {
-        let child = Uuid::new_v4();
-        let now = Timestamp::now().0.to_rfc3339();
-        exec(
-            conn,
-            "INSERT INTO tasks (id, title, state, created_at, parent, work)
-             VALUES (?1, ?2, 'Backlog', ?3, ?4, ?5)",
-            params![
-                child.to_string(),
-                part.title,
-                now,
-                id.to_string(),
-                part_work(part, parent_work.as_ref())?.as_ref().map(to_json).transpose()?,
-            ],
-        )?;
+        let child = insert_part(conn, id, part)?;
         let reason = format!("part of card {id}");
         request_run_inner(conn, child, actor.clone(), Some(part.prompt.clone()), &reason)?;
         // After the request, which would take it for a starting card.
@@ -845,6 +1028,27 @@ fn split(
     let note = format!("split into {n} card{}", if n == 1 { "" } else { "s" });
     record(conn, id, from, &TaskState::Blocked, actor, Some(note))?;
     Ok(children)
+}
+
+/// A new card in `Backlog` below card `parent`, with the same provider unless the part
+/// has one of its own.
+fn insert_part(conn: &Connection, parent: TaskId, part: &Part) -> Result<TaskId, KanbanError> {
+    let id = Uuid::new_v4();
+    let work = part_work(part, work_of(conn, parent)?.as_ref())?;
+    exec(
+        conn,
+        "INSERT INTO tasks (id, title, state, created_at, parent, work, provider)
+         VALUES (?1, ?2, 'Backlog', ?3, ?4, ?5, COALESCE(?6, (SELECT provider FROM tasks WHERE id = ?4)))",
+        params![
+            id.to_string(),
+            part.title,
+            Timestamp::now().0.to_rfc3339(),
+            parent.to_string(),
+            work.as_ref().map(to_json).transpose()?,
+            part.provider,
+        ],
+    )?;
+    Ok(id)
 }
 
 /// Cancel the cards of a split that have not started, and everything below them.
@@ -952,7 +1156,10 @@ fn resume_parent(conn: &Connection, id: TaskId, split: &str) -> Result<(), Kanba
         let why = "its parts are done, but its saved conversation could not be read; run it again";
         return cancel_card(conn, &task, &actor, why);
     };
-    checkpoint.add_results(results);
+    // Finished work waits for a verdict on it, which the host reads from the card itself.
+    if checkpoint.finished.is_none() {
+        checkpoint.add_results(results);
+    }
     let locked = is_locked(conn, id)?;
     let note = "its parts are done".to_string();
     transition_inner(conn, id, TaskState::Todo, actor.clone(), Some(note))?;
@@ -1067,6 +1274,9 @@ fn record(
         ],
     )
     .map_err(|e| KanbanError::Storage(format!("history insert (code {})", sqlite_code(&e))))?;
+    if from != to {
+        post(conn, &Message::card_changed(id, to))?;
+    }
     Ok(())
 }
 
@@ -1236,6 +1446,9 @@ fn get_inner(conn: &Connection, id: TaskId) -> Result<Task, KanbanError> {
         id, title, state, actor, depends_on, block_reason, history, created_at, prompt, result,
         run_requested, question, run_when_ready, work, waiting_for_files,
         can_continue: kept && at_rest,
+        provider: conn
+            .query_row("SELECT provider FROM tasks WHERE id = ?1", [id.to_string()], |r| r.get(0))
+            .map_err(|e| KanbanError::Storage(format!("provider (code {})", sqlite_code(&e))))?,
         holds_files: work_files && is_locked(conn, id)?,
         // It says nothing about a card that has ended its run since.
         stopping: running
@@ -1364,7 +1577,7 @@ mod tests {
                 can_retry: false,
                 asked_at: Timestamp::now(),
                 plan: None,
-                changes: changes.map(|commit| wyrtloom_core::kanban::Proposal { commit, result: "R".into(), check: None }),
+                changes: changes.map(|commit| wyrtloom_core::kanban::Proposal { commit, result: "R".into(), check: None, answers: vec![] }),
             };
             let open = question.id;
             b.ask(id, "w".into(), question, Checkpoint::new("go")).unwrap();
@@ -1787,6 +2000,7 @@ mod tests {
             prompt: p.to_string(),
             files: vec![],
             reads: vec![],
+            provider: None,
         };
         Plan { parts: prompts.iter().map(part).collect(), limits: LIMITS }
     }
@@ -2112,7 +2326,7 @@ mod tests {
             can_retry: true,
             asked_at: Timestamp::now(),
             plan: None,
-            changes: Some(Proposal { commit: "c0ffee".repeat(7), result: "did it".into(), check: None }),
+            changes: Some(Proposal { commit: "c0ffee".repeat(7), result: "did it".into(), check: None, answers: vec![] }),
         };
         let qid = question.id;
         b.ask(id, "agent".into(), question, saved()).unwrap();
@@ -2125,6 +2339,7 @@ mod tests {
             prompt: p.to_string(),
             files: list(files),
             reads: list(reads),
+            provider: None,
         };
         Plan { parts: prompts.iter().map(part).collect(), limits: LIMITS }
     }
@@ -2316,5 +2531,72 @@ mod tests {
         let work = Work { project: "p".into(), files: list(&["./src/", "src"]), reads: vec![] };
         let id = b.create(NewTask { work: Some(work), ..new_task("w") }).unwrap();
         assert_eq!(b.get(id).unwrap().work.unwrap().files, ["src"]);
+    }
+
+    // ── Messages and providers ──────────────────────────────────────────────
+
+    use wyrtloom_core::messages::{Answered, Stand};
+
+    fn follow(b: &SqliteKanbanBoard, key: &str, cause: TaskId, files: &[&str], limits: &Limits) -> Result<TaskId, KanbanError> {
+        let part = Part { title: "F".into(), prompt: "p".into(), files: list(files), reads: vec![], provider: None };
+        b.follow_up(key, cause, &part, limits, "plugin:x".into())
+    }
+
+    #[test]
+    fn positions_and_answers_are_kept_and_old_messages_go() {
+        let b = board();
+        assert_eq!((b.newest().unwrap(), b.position("l").unwrap()), (0, None));
+        let id = b.create(new_task("t")).unwrap();
+        for state in [TaskState::Ready, TaskState::Backlog] {
+            b.post(&Message::card_changed(id, &state)).unwrap();
+        }
+        let of = |after, limit| b.after(after, &["card.changed".into(), "card.changed".into()], limit).unwrap();
+        assert_eq!(of(0, 1).len(), 1);
+        assert_eq!(of(0, 9).iter().map(|(n, _)| *n).collect::<Vec<_>>(), [1, 2]);
+        assert!(b.after(0, &["work.merged".into()], 9).unwrap().is_empty());
+        b.set_position("l", 1).unwrap();
+        b.set_position("l", 2).unwrap();
+        assert_eq!(b.position("l").unwrap(), Some(2));
+        let answer = |reason: &str| {
+            Saved::Final(Answered { listener: "l".into(), stand: Stand::Object, reason: reason.into(), advice: String::new(), required: true })
+        };
+        b.save_answer(id, "c1", "l", &Saved::Asked(id)).unwrap();
+        b.save_answer(id, "c1", "l", &answer("r")).unwrap();
+        assert_eq!(b.answers(id, "c1").unwrap(), [("l".to_string(), answer("r"))]);
+        assert!(b.answers(id, "c2").unwrap().is_empty());
+        let later = Timestamp(Timestamp::now().0 + chrono::Duration::seconds(5));
+        assert_eq!(b.forget(&later).unwrap(), 2);
+        // Numbers go on, or a listener would wait for ones that never come.
+        assert_eq!((b.newest().unwrap(), b.answers(id, "c1").unwrap().len()), (2, 1));
+        b.post(&Message::card_changed(id, &TaskState::Done)).unwrap();
+        assert_eq!(b.newest().unwrap(), 3);
+    }
+
+    #[test]
+    fn a_card_that_follows_is_made_once_and_within_limits() {
+        let b = board();
+        let work = Work { project: "p".into(), files: list(&["src"]), reads: vec![] };
+        let cause = b.create(NewTask { work: Some(work), ..new_task("t") }).unwrap();
+        b.choose_provider(cause, "human:a".into(), Some("other".into())).unwrap();
+        let id = follow(&b, "k", cause, &["src/a"], &LIMITS).unwrap();
+        assert_eq!(follow(&b, "k", cause, &["src/a"], &LIMITS).unwrap(), id);
+        let card = b.get(id).unwrap();
+        assert_eq!((card.state, card.parent, card.provider.as_deref()), (TaskState::Backlog, Some(cause), Some("other")));
+        assert!(follow(&b, "k2", cause, &["etc"], &LIMITS).is_err(), "files outside those of its cause");
+        assert!(follow(&b, "k3", cause, &["src"], &Limits { max_cards: 1, ..LIMITS }).is_err());
+        assert!(follow(&b, "k4", id, &["src/a"], &Limits { max_depth: 1, ..LIMITS }).is_err());
+        assert_eq!(b.list(&TaskQuery::default()).unwrap().len(), 2);
+        assert_eq!(b.get(cause).unwrap().state, TaskState::Backlog, "its cause waits for nothing");
+    }
+
+    #[test]
+    fn a_provider_is_chosen_while_a_card_rests() {
+        let b = board();
+        let id = b.create(new_task("t")).unwrap();
+        b.request_run(id, "human:a".into(), Some("p".into())).unwrap();
+        b.choose_provider(id, "human:a".into(), Some("other".into())).unwrap();
+        assert_eq!(b.get(id).unwrap().provider.as_deref(), Some("other"));
+        b.transition(id, TaskState::Running, "agent:a".into(), None).unwrap();
+        assert!(b.choose_provider(id, "human:a".into(), None).is_err());
     }
 }

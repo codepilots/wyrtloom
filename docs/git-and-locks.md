@@ -45,7 +45,8 @@ So this is also the feature that lets agents change files at all.
 
    `find` must occur exactly once. A change that does not apply, or is outside `files`, is a failed
    attempt, like any unusable reply.
-5. The host commits to the card's branch. The card is `Blocked` with a question that names the
+5. The host commits to the card's branch, and makes the agent's steps into one commit, so that only what is
+   shown gets merged. The card is `Blocked` with a question that names the
    commit, and shows the diff. So `Done` always means merged.
 6. An Operator chooses:
 
@@ -145,9 +146,10 @@ merged only records it. Branches move only if they are still where the host last
 
 ## Limits of this design
 
-- **Nothing is compiled or tested.** Agents cannot run commands, so broken code looks like any other
-  diff. Run your tests on `wyrtloom/main` before taking it over.
-- **Locks do not see meaning.** Two cards can change different files and still break each other.
+- **Nothing is compiled or tested** unless [checks](checks.md) are on, for Python projects. Broken code otherwise looks like any
+  other diff. Run your tests on `wyrtloom/main` before taking it over.
+- **Locks do not see meaning.** Two cards can change different files and still break each other. The plugin
+  `wyrtloom-recheck-merged` tests the merged work again.
 - **Locks do not bind a Hermes terminal.** Hermes can take part by replying with changes, but what it
   does with its own tools goes around branches and locks.
 - **Large files do not fit.** Small local models with a 4096-token context cope only with short ones.

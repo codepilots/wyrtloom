@@ -214,6 +214,9 @@ pub struct Checked {
     pub commit: String,
     pub base: String,
     pub verdict: Verdict,
+    /// Whether work may be merged without it if nothing could be measured.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
     /// Why it is not Good.
     pub reasons: Vec<String>,
     /// `None` if nothing could be measured.
@@ -232,7 +235,8 @@ pub struct Checked {
 impl Checked {
     /// Whether a person has to say twice that they want to merge this.
     pub fn needs_confirmation(&self) -> bool {
-        matches!(self.verdict, Verdict::Failing | Verdict::NotChecked)
+        self.verdict == Verdict::Failing
+            || (self.verdict == Verdict::NotChecked && !self.optional)
             || self.inspected.iter().any(Inspected::is_alarming)
     }
 
@@ -384,6 +388,24 @@ impl Drop for Scratch {
     }
 }
 
+/// The ordinary files in a folder that the host wrote itself, as paths below it.
+fn files_below(top: &Path) -> std::io::Result<Vec<String>> {
+    let (mut files, mut folders) = (vec![], vec![top.to_path_buf()]);
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                folders.push(entry.path());
+            } else if kind.is_file() {
+                files.extend(entry.path().strip_prefix(top).ok().and_then(|p| p.to_str()).map(String::from));
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
 /// The checkers there are, and how to use them.
 pub struct Checks {
     pub checkers: Vec<Arc<dyn Checker>>,
@@ -393,6 +415,8 @@ pub struct Checks {
     pub min_lines: u32,
     /// How often a check may return work to the agent.
     pub send_back: u32,
+    /// Whether people said that work has to be checked.
+    pub required: bool,
     /// One at a time, as each may use much of the machine.
     pub busy: Mutex<()>,
 }
@@ -460,6 +484,36 @@ impl Checks {
         };
         let printed = self.alone(stop).and_then(|_busy| checker.try_out(&branch.project, &new, program, stop));
         Ok(printed.map(|text| mark_invisible(&text)))
+    }
+
+    /// Run the tests of a project with all merged work.
+    pub fn merged(
+        &self,
+        workspace: &dyn Workspace,
+        project: &str,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Result<Measured, CheckError>, WorkspaceError> {
+        let failed = |e: std::io::Error| WorkspaceError::Storage(format!("no room for a copy: {e}"));
+        let scratch = Scratch::new().map_err(failed)?;
+        let (new, old) = (scratch.0.join("new"), scratch.0.join("old"));
+        workspace.export_merged(project, &new)?;
+        // Compared with nothing, as it is not about a change.
+        std::fs::create_dir(&old).map_err(failed)?;
+        let files = files_below(&new).map_err(failed)?;
+        let exported = Exported { commit: String::new(), base: String::new(), files, changed: vec![] };
+        let Some(checker) = self.checkers.iter().find(|c| c.finds(&exported.files)) else {
+            return Ok(Err(CheckError::Impossible("there is no checker for this kind of project".into())));
+        };
+        let job = Job {
+            project,
+            new: &new,
+            old: &old,
+            exported: &exported,
+            depth: Depth::Tests,
+            max_minutes: self.max_minutes,
+            max_faults: 0,
+        };
+        Ok(self.alone(stop).and_then(|_busy| checker.run(&job, stop)).map(|m| clean(&m)))
     }
 
     fn alone(&self, stop: &dyn Fn() -> bool) -> Result<std::sync::MutexGuard<'_, ()>, CheckError> {
@@ -532,6 +586,7 @@ mod tests {
     fn checked(m: Measured) -> Checked {
         let (verdict, reasons) = judge(&m, &[], 90);
         Checked {
+            optional: false,
             commit: "c".into(),
             base: "b".into(),
             verdict,
@@ -646,6 +701,8 @@ mod tests {
         for verdict in [Verdict::Failing, Verdict::NotChecked] {
             assert!(Checked { verdict, ..c.clone() }.needs_confirmation());
         }
+        assert!(Checked { verdict: Verdict::Failing, optional: true, ..c.clone() }.needs_confirmation());
+        assert!(!Checked { verdict: Verdict::NotChecked, optional: true, ..c }.needs_confirmation());
     }
 
     #[test]

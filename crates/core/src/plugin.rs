@@ -118,7 +118,7 @@ impl CoreContractVersions {
         m.insert("wyrtloom.sandbox".into(),     SemVer::new(0, 1, 0));
         m.insert("wyrtloom.logger".into(),      SemVer::new(0, 1, 0));
         m.insert("wyrtloom.escalation".into(),  SemVer::new(0, 1, 0));
-        m.insert("wyrtloom.bus".into(),         SemVer::new(0, 1, 0));
+        m.insert("wyrtloom.bus".into(),         SemVer::new(1, 0, 0));
         // New contracts (implementations ship as separate plugin repos).
         m.insert("wyrtloom.persistence".into(), SemVer::new(0, 1, 0));
         m.insert("wyrtloom.users".into(),       SemVer::new(0, 1, 0));
@@ -126,6 +126,7 @@ impl CoreContractVersions {
         m.insert("wyrtloom.frontend".into(),    SemVer::new(0, 1, 0));
         m.insert("wyrtloom.workspace".into(),   SemVer::new(0, 1, 0));
         m.insert("wyrtloom.check".into(),       SemVer::new(0, 1, 0));
+        m.insert("wyrtloom.listener".into(),    SemVer::new(0, 1, 0));
         Self(m)
     }
 

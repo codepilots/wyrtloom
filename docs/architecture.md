@@ -25,7 +25,7 @@ of v0.1 the core kernel is:
 | **Security & Trust module** | `security.rs` | It is the thing that verifies plugins; it cannot itself be one (Bootstrap lens). |
 | **Plugin loader / manifest / capability model** | `plugin.rs` | The bootstrap mechanism that loads everything else. |
 | **Sandbox interface** | `sandbox.rs` (`SandboxRuntime` trait) | The *contract*; the wasmtime runtime is a core-controlled plugin loaded before any untrusted code. |
-| **Message-bus primitive** | `bus.rs` (`BootstrapBus` + `MessageBus` trait) | A minimal synchronous bus must exist before a bus *plugin* can announce "loaded". |
+| **Messages** | `messages.rs`, `hub.rs` (and the contracts `bus.rs`, `listener.rs`) | Who may hear, publish and hold work back must be the same for every plugin. Delivery is a plugin. |
 | **Kanban state-machine contract** | `kanban.rs` (`KanbanBoard` trait + legal-transition table) | The entire ecosystem depends on the states/transitions/locking being identical across installations. |
 | **Canonical encoder** | `canon.rs` (`CanonicalEncoder`) | Several components must produce byte-identical signing input across process/crate boundaries. |
 | **Shared types & cost-model schema** | `types.rs`, `provider.rs` (`Usage`, `Money`, `ModelDescriptor`) | So all callers and the future ML tuner read usage uniformly regardless of provider. |
@@ -121,8 +121,8 @@ the specification and must be applied to any future proposal to expand the core.
 
 1. **The Bootstrap lens** — *Can this exist before the plugin loader runs?* If something
    must already be running for a component to load, the component (or its minimal seed)
-   belongs in core. The message bus is the canonical case: you cannot load a bus *plugin*
-   without something already able to carry the "loaded" signal, so `BootstrapBus` is core.
+   belongs in core. The security module is the canonical case: it verifies plugins, so it cannot
+   be one.
 
 2. **The Ecosystem lens** — *If this interface varied between installations, would plugins
    stop being portable?* If yes, the **interface contract** must live in core and be
@@ -154,7 +154,7 @@ last, inside the sandbox.**
 1.  Security & Trust Module initialises   (root of trust; self_check first)
 2.  Plugin Loader initialises             (CoreContractVersions established)
 3.  Sandbox Runtime loads                 (core-controlled; verified)
-4.  Message Bus Primitive starts          (BootstrapBus)
+4.  Message declarations are compared     (delivery starts last, with the plugins)
 5.  Kanban State Machine starts
 6.  LLM Provider Interface registers
 7.  Call Logger + Human Escalation interfaces register
@@ -173,8 +173,7 @@ What `Bootstrapper::run` actually does, in order:
    check fails (e.g. an all-zero RNG-failed key). This is the *SAFE-before-unsafe* anchor:
    nothing else runs until the root of trust verifies itself.
 2. Build `CoreContractVersions::v0_1()` — the floor versions the loader checks against.
-3. Construct the `BootstrapBus`.
-4. For every registered manifest:
+3. For every registered manifest:
    - `PluginManifest::validate_name` — name must match `[a-z0-9_-]{1,64}` (rejects
      `../evil`, escape sequences, uppercase, over-length).
    - contract-version check — each declared `(contract_id, required)` must be
@@ -184,7 +183,6 @@ What `Bootstrapper::run` actually does, in order:
      (`LoadError::SafePluginRequestedCapability`).
    - `SecurityModule::verify(manifest)` — capability allow-listing against the policy;
      rejection is honoured.
-5. Publish a `wyrtloom.boot` "complete" event on the bus.
 
 ---
 
@@ -202,7 +200,8 @@ repository**. The in-tree `crates/` mirror the default v0.1 implementations.
 | `wyrtloom.client_auth` | `client_auth::ClientAuthScheme` | `wyrtloom-clientauth-tofu` (TOFU + asymmetric keys) |
 | `wyrtloom.logger` | `logger::CallLogger` | `plugin-logger-sqlite` |
 | `wyrtloom.sandbox` | `sandbox::SandboxRuntime` | `plugin-sandbox-wasmtime` |
-| `wyrtloom.bus` | `bus::MessageBus` | `plugin-bus-tokio` (in-process Tokio channels) |
+| `wyrtloom.bus` | `bus::MessageBus` | `plugin-bus-tokio` (in this process; the board keeps the messages) |
+| `wyrtloom.listener` | `listener::Listener` | Ten plugins ([plugin-messages.md](plugin-messages.md#the-ten-plugins)) |
 | `wyrtloom.escalation` | `escalation::HumanEscalation` | `plugin-escalation-cli` |
 | `wyrtloom.frontend` | `frontend::Frontend` | `wyrtloom-dashboard-api` ([runtime.md](runtime.md)) |
 | `wyrtloom.workspace` | `workspace::Workspace` | `wyrtloom-workspace-git` ([git-and-locks.md](git-and-locks.md)) |

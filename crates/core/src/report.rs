@@ -263,6 +263,7 @@ mod tests {
     fn checked(verdict: Verdict) -> Checked {
         let fault = Fault { path: "a.py".into(), line: 2, was: "x >= 1".into(), now: "x > 1 | <b>".into() };
         Checked {
+            optional: false,
             commit: "c0ffee".repeat(7)[..40].into(),
             base: "b".into(),
             verdict,

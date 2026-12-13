@@ -11,6 +11,7 @@ use crate::report::Recorder;
 use crate::settings::SettingsStore;
 use crate::types::TaskId;
 use crate::workspace::Workspace;
+use serde::Serialize;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -42,6 +43,17 @@ impl CallHistory for ReadOnlyLog {
     }
 }
 
+/// A provider and model, for people to choose from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProviderInfo {
+    /// For [`KanbanBoard::choose_provider`]. `None` for the usual one.
+    pub id: Option<String>,
+    pub name: String,
+    pub model: String,
+    /// Whether it is an agent that can run commands on the host's computer.
+    pub runs_commands: bool,
+}
+
 /// What the host lends to a frontend.
 #[derive(Clone)]
 pub struct CoreHandles {
@@ -54,6 +66,8 @@ pub struct CoreHandles {
     pub recorder: Option<Arc<Recorder>>,
     /// For showing and changing settings. `None` if the host has none to offer.
     pub settings: Option<Arc<dyn SettingsStore>>,
+    /// The providers a card may run with. The first is the usual one.
+    pub providers: Vec<ProviderInfo>,
     /// The `wyrtloom.toml` the host was started with.
     pub config_path: String,
 }

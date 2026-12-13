@@ -4,6 +4,7 @@
 //! The agent asks for tools, the host runs them here and sends back the results.
 //! Every path is checked against the card, whichever tool it is for.
 
+use crate::hub::Gate;
 use crate::check::{judge, shorten, Checked, Checks, CheckError, Depth, Explained, Place, Verdict};
 use crate::kanban::Work;
 use crate::logger::ToolUse;
@@ -188,6 +189,8 @@ pub(crate) struct Desk {
     pub message: String,
     /// `None` if work is not checked.
     pub checking: Option<Checking>,
+    /// What plugins said last, and about which commit.
+    pub gate: RefCell<Option<(String, Gate)>>,
 }
 
 /// The checks of one run.
@@ -278,6 +281,7 @@ impl Desk {
             }
             let reasons = outcome.measured.as_ref().err().map(CheckError::to_string);
             let checked = Checked {
+                optional: false,
                 commit: outcome.exported.commit,
                 base: outcome.exported.base,
                 verdict: Verdict::NotChecked,

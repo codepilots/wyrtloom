@@ -54,6 +54,12 @@ A page should only show a kind that it does not know.
 Turning a plugin off takes back `allow_git` or `allow_sandboxed_run` if nothing else uses it. Folders and hosts in `[security]` stay,
 as they may be there for other reasons.
 
+## What a plugin listens for
+
+An overview also has what each plugin publishes and `listens` for, and a change may set `listens` by topic to `off`, `on` or `required`.
+Turning a plugin on also asks about what it may do (`may`), and about each topic. More access and less protection are asked about. A plugin that
+keeps failing is shown at the top, with the reason. See [plugin-messages.md](plugin-messages.md).
+
 ## Security review
 
 | Threat | Handling |

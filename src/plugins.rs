@@ -7,20 +7,25 @@ use std::path::{Component, Path};
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use plugin_bus_tokio::LocalBus;
 use plugin_escalation_cli::{CliEscalation, ScriptedEscalation};
 use plugin_kanban_sqlite::SqliteKanbanBoard;
 use plugin_logger_sqlite::SqliteCallLogger;
 use plugin_provider_ollama::OllamaProvider;
 use plugin_sandbox_wasmtime::WasmtimeSandbox;
 use wyrtloom_config::sections::plugin_values;
-use wyrtloom_config::{Config, PluginEntry, Project, ProviderSection, Settings};
+use wyrtloom_config::{Config, PluginEntry, Project, ProviderChoice, ProviderSection, Settings};
 use wyrtloom_check_python::PythonChecker;
+use wyrtloom_core::bus::MessageBus;
 use wyrtloom_core::check::Checker;
 use wyrtloom_core::bootstrap::{BootstrappedSystem, Bootstrapper};
 use wyrtloom_core::escalation::HumanEscalation;
-use wyrtloom_core::frontend::Frontend;
+use wyrtloom_core::frontend::{Frontend, ProviderInfo};
+use wyrtloom_core::hub::Member;
 use wyrtloom_core::kanban::KanbanBoard;
+use wyrtloom_core::listener::Listener;
 use wyrtloom_core::logger::CallLogger;
+use wyrtloom_core::messages::{listening, Answered, Listening, Messages, Stand, Topics};
 use wyrtloom_core::plugin::{Capability, PluginClass, PluginManifest};
 use wyrtloom_core::provider::LlmProvider;
 use wyrtloom_core::sandbox::SandboxRuntime;
@@ -50,6 +55,8 @@ pub struct Wiring {
     /// SQLite file for the call log; `None` keeps it in memory.
     pub logger_db: Option<String>,
     pub provider: ProviderSection,
+    /// Others that a card may choose.
+    pub choices: Vec<ProviderChoice>,
     /// Repositories that cards may work on.
     pub projects: Vec<Project>,
     /// Ask a human on the terminal when an agent blocks.
@@ -67,6 +74,7 @@ impl Wiring {
             kanban_db: cfg.storage.kanban_db.clone().or_else(|| env("WYRTLOOM_KANBAN_DB")),
             logger_db: cfg.storage.logger_db.clone().or_else(|| env("WYRTLOOM_LOGGER_DB")),
             provider: cfg.provider.clone(),
+            choices: cfg.choices.clone(),
             projects: cfg.projects.clone(),
             interactive: std::env::var_os("WYRTLOOM_INTERACTIVE").is_some(),
             mode,
@@ -82,7 +90,8 @@ pub const CHECK_DATA: &str = "check-data";
 /// The running plugins, by the contract each one provides.
 pub struct Plugins {
     pub kanban: Arc<dyn KanbanBoard>,
-    pub provider: Arc<dyn LlmProvider>,
+    /// The usual one first, then those that a card may choose.
+    pub providers: Vec<Provider>,
     pub logger: Arc<dyn CallLogger>,
     pub sandbox: Arc<dyn SandboxRuntime>,
     pub escalation: Arc<dyn HumanEscalation>,
@@ -90,8 +99,10 @@ pub struct Plugins {
     pub workspace: Option<Arc<dyn Workspace>>,
     /// Empty unless `[check]` is on and this is serving.
     pub checkers: Vec<Arc<dyn Checker>>,
-    /// Whether the provider is an agent that can run commands itself.
-    pub runs_commands: bool,
+    /// Plugins that listen or publish, when serving.
+    pub members: Vec<Member>,
+    /// Present when serving with the plugin enabled.
+    pub bus: Option<Arc<dyn MessageBus>>,
     /// Present when serving with a frontend enabled.
     pub frontend: Option<Arc<dyn Frontend>>,
     /// Held while serving: one worker per board, and one writer of the frontend's
@@ -99,34 +110,49 @@ pub struct Plugins {
     pub lock: Option<File>,
 }
 
+/// A provider with the model that it is to run.
+pub struct Provider {
+    pub info: ProviderInfo,
+    pub section: ProviderSection,
+    pub provider: Arc<dyn LlmProvider>,
+}
+
 /// How to construct a plugin, which also fixes the contract it provides.
 enum Construct {
     Kanban(fn(&Wiring) -> Result<Arc<dyn KanbanBoard>>),
-    Provider(fn(&Wiring) -> Result<Arc<dyn LlmProvider>>),
+    /// With the name that config sections use it by.
+    Provider(&'static str, fn(&ProviderSection) -> Result<Arc<dyn LlmProvider>>),
     Logger(fn(&Wiring) -> Result<Arc<dyn CallLogger>>),
     Sandbox(fn(&Wiring) -> Result<Arc<dyn SandboxRuntime>>),
     Escalation(fn(&Wiring) -> Result<Arc<dyn HumanEscalation>>),
     Frontend(fn(&Settings) -> Result<Arc<dyn Frontend>>),
     Workspace(fn(&Wiring) -> Result<Arc<dyn Workspace>>),
-    /// The only contract that several plugins may provide, one for each language.
+    /// One for each language.
     Check(fn(&Values) -> Result<Arc<dyn Checker>>),
-    /// Verified but not constructed: nothing in this host consumes a bus yet.
-    Bus,
+    Listener(fn(&Values) -> Result<Arc<dyn Listener>>),
+    /// It keeps its messages on the board.
+    Bus(fn(Arc<dyn KanbanBoard>) -> Result<Arc<dyn MessageBus>>),
 }
 
 impl Construct {
     fn contract(&self) -> &'static str {
         match self {
             Construct::Kanban(_) => "wyrtloom.kanban",
-            Construct::Provider(_) => "wyrtloom.provider",
+            Construct::Provider(..) => "wyrtloom.provider",
             Construct::Logger(_) => "wyrtloom.logger",
             Construct::Sandbox(_) => "wyrtloom.sandbox",
             Construct::Escalation(_) => "wyrtloom.escalation",
             Construct::Frontend(_) => "wyrtloom.frontend",
             Construct::Workspace(_) => "wyrtloom.workspace",
             Construct::Check(_) => "wyrtloom.check",
-            Construct::Bus => "wyrtloom.bus",
+            Construct::Listener(_) => "wyrtloom.listener",
+            Construct::Bus(_) => "wyrtloom.bus",
         }
+    }
+
+    /// Whether several enabled plugins may provide this contract.
+    fn is_shared(&self) -> bool {
+        matches!(self, Construct::Provider(..) | Construct::Check(_) | Construct::Listener(_))
     }
 }
 
@@ -140,6 +166,8 @@ struct Builtin {
     needs: fn(&Wiring, &Settings) -> Result<Vec<Capability>>,
     /// What may be in `[plugin.settings]`. Anything else there is an error.
     settings: fn() -> Described,
+    /// What it publishes and listens for.
+    messages: fn() -> Messages,
     construct: Construct,
 }
 
@@ -151,10 +179,11 @@ fn described(title: &'static str, about: &'static str) -> Described {
 static CATALOG: &[Builtin] = &[
     Builtin {
         name: "plugin-kanban-sqlite",
-        version: (0, 6, 0),
+        version: (0, 7, 0),
         class: PluginClass::Unsafe,
         settings: || described("Board", "Keeps the cards, in a file."),
         needs: |w, _| db_needs(&w.kanban_db),
+        messages: Messages::default,
         construct: Construct::Kanban(|w| {
             Ok(Arc::new(match &w.kanban_db {
                 Some(path) => SqliteKanbanBoard::open(path)?,
@@ -168,9 +197,10 @@ static CATALOG: &[Builtin] = &[
         class: PluginClass::Unsafe,
         settings: || described("Ollama", "Runs models on this computer."),
         needs: |w, _| provider_needs(w, "ollama"),
-        construct: Construct::Provider(|w| {
-            let ollama = OllamaProvider::new(w.provider.base_url.clone()).map_err(|e| anyhow!(e))?;
-            Ok(Arc::new(ollama.with_context(w.provider.context_tokens)))
+        messages: Messages::default,
+        construct: Construct::Provider("ollama", |p| {
+            let ollama = OllamaProvider::new(p.base_url.clone()).map_err(|e| anyhow!(e))?;
+            Ok(Arc::new(ollama.with_context(p.context_tokens)))
         }),
     },
     Builtin {
@@ -181,8 +211,9 @@ static CATALOG: &[Builtin] = &[
         needs: |w, _| provider_needs(w, "nous"),
         // The key comes from NOUS_API_KEY, never from the config, and the crate
         // refuses to send it anywhere but the hosted endpoint or loopback.
-        construct: Construct::Provider(|w| {
-            Ok(Arc::new(NousProvider::from_env_at(&w.provider.base_url).map_err(|e| anyhow!(e))?))
+        messages: Messages::default,
+        construct: Construct::Provider("nous", |p| {
+            Ok(Arc::new(NousProvider::from_env_at(&p.base_url).map_err(|e| anyhow!(e))?))
         }),
     },
     Builtin {
@@ -198,8 +229,9 @@ static CATALOG: &[Builtin] = &[
             Ok(needs)
         },
         // The key comes from HERMES_API_KEY and is only sent to loopback.
-        construct: Construct::Provider(|w| {
-            Ok(Arc::new(HermesProvider::from_env_at(&w.provider.base_url).map_err(|e| anyhow!(e))?))
+        messages: Messages::default,
+        construct: Construct::Provider("hermes", |p| {
+            Ok(Arc::new(HermesProvider::from_env_at(&p.base_url).map_err(|e| anyhow!(e))?))
         }),
     },
     Builtin {
@@ -208,6 +240,7 @@ static CATALOG: &[Builtin] = &[
         class: PluginClass::Unsafe,
         settings: || described("Call log", "Keeps every call to the model, in a file."),
         needs: |w, _| db_needs(&w.logger_db),
+        messages: Messages::default,
         construct: Construct::Logger(|w| {
             Ok(Arc::new(match &w.logger_db {
                 Some(path) => SqliteCallLogger::open(path)?,
@@ -221,6 +254,7 @@ static CATALOG: &[Builtin] = &[
         class: PluginClass::Safe,
         settings: || described("WebAssembly sandbox", "Runs small modules that can reach nothing."),
         needs: |_, _| Ok(vec![]),
+        messages: Messages::default,
         construct: Construct::Sandbox(|_| Ok(Arc::new(WasmtimeSandbox::new()?))),
     },
     Builtin {
@@ -229,6 +263,7 @@ static CATALOG: &[Builtin] = &[
         class: PluginClass::Safe,
         settings: || described("Questions in the terminal", "Asks there when an agent is stuck, if Wyrtloom is started for that. Otherwise the card waits for an answer."),
         needs: |_, _| Ok(vec![]),
+        messages: Messages::default,
         construct: Construct::Escalation(|w| {
             // When serving, only the terminal one is used: see `serve` in main.rs.
             Ok(if w.interactive {
@@ -255,6 +290,7 @@ static CATALOG: &[Builtin] = &[
             }
             Ok(needs)
         },
+        messages: Messages::default,
         construct: Construct::Frontend(|settings| {
             Ok(Arc::new(Dashboard::open(DashboardSettings::from_config(settings)?)?))
         }),
@@ -267,6 +303,7 @@ static CATALOG: &[Builtin] = &[
         // It runs the `git` program on the repositories in [[project]], and writes
         // nowhere else.
         needs: |_, _| Ok(vec![Capability::Git]),
+        messages: Messages::default,
         construct: Construct::Workspace(|w| {
             Ok(Arc::new(GitWorkspace::open(&w.projects).map_err(|e| anyhow!(e))?))
         }),
@@ -278,17 +315,115 @@ static CATALOG: &[Builtin] = &[
         settings: wyrtloom_check_python::settings,
         // It runs the tests of projects, which agents write, in a sandbox.
         needs: |_, _| Ok(vec![Capability::SandboxedRun, writes_beside(&format!("{CHECK_DATA}/x"))?]),
+        messages: wyrtloom_check_python::messages,
         construct: Construct::Check(|settings| {
             Ok(Arc::new(PythonChecker::with_settings(CHECK_DATA, settings).map_err(|e| anyhow!(e))?))
         }),
     },
+    // Those that only listen, publish and answer. What they may ask of the host is agreed
+    // to apart from their capabilities: see `Right`.
     Builtin {
-        name: "plugin-bus-tokio",
+        name: "wyrtloom-clock",
         version: (0, 1, 0),
         class: PluginClass::Safe,
-        settings: || described("Message bus", "Not used by anything yet."),
+        settings: wyrtloom_clock::settings,
         needs: |_, _| Ok(vec![]),
-        construct: Construct::Bus,
+        messages: wyrtloom_clock::messages,
+        construct: Construct::Listener(|values| Ok(Arc::new(wyrtloom_clock::Clock::new(values)))),
+    },
+    Builtin {
+        name: "wyrtloom-stall-watch",
+        version: (0, 1, 0),
+        class: PluginClass::Safe,
+        settings: wyrtloom_stall_watch::settings,
+        needs: |_, _| Ok(vec![]),
+        messages: wyrtloom_stall_watch::messages,
+        construct: Construct::Listener(|values| Ok(Arc::new(wyrtloom_stall_watch::StallWatch::new(values)))),
+    },
+    Builtin {
+        name: "wyrtloom-secret-scan",
+        version: (0, 1, 0),
+        class: PluginClass::Safe,
+        settings: wyrtloom_secret_scan::settings,
+        needs: |_, _| Ok(vec![]),
+        messages: wyrtloom_secret_scan::messages,
+        construct: Construct::Listener(|values| Ok(Arc::new(wyrtloom_secret_scan::SecretScan::new(values)))),
+    },
+    Builtin {
+        name: "wyrtloom-protected-paths",
+        version: (0, 1, 0),
+        class: PluginClass::Safe,
+        settings: wyrtloom_protected_paths::settings,
+        needs: |_, _| Ok(vec![]),
+        messages: wyrtloom_protected_paths::messages,
+        construct: Construct::Listener(|values| Ok(Arc::new(wyrtloom_protected_paths::ProtectedPaths::new(values)))),
+    },
+    Builtin {
+        name: "wyrtloom-dependency-guard",
+        version: (0, 1, 0),
+        class: PluginClass::Safe,
+        settings: wyrtloom_dependency_guard::settings,
+        needs: |_, _| Ok(vec![]),
+        messages: wyrtloom_dependency_guard::messages,
+        construct: Construct::Listener(|values| Ok(Arc::new(wyrtloom_dependency_guard::DependencyGuard::new(values)))),
+    },
+    Builtin {
+        name: "wyrtloom-review-tests",
+        version: (0, 1, 0),
+        class: PluginClass::Safe,
+        settings: wyrtloom_review_tests::settings,
+        needs: |_, _| Ok(vec![]),
+        messages: wyrtloom_review_tests::messages,
+        construct: Construct::Listener(|values| Ok(Arc::new(wyrtloom_review_tests::ReviewTests::new(values)))),
+    },
+    Builtin {
+        name: "wyrtloom-recheck-merged",
+        version: (0, 1, 0),
+        class: PluginClass::Safe,
+        settings: wyrtloom_recheck_merged::settings,
+        needs: |_, _| Ok(vec![]),
+        messages: wyrtloom_recheck_merged::messages,
+        construct: Construct::Listener(|values| Ok(Arc::new(wyrtloom_recheck_merged::RecheckMerged::new(values)))),
+    },
+    Builtin {
+        name: "wyrtloom-fix-tests",
+        version: (0, 1, 0),
+        class: PluginClass::Safe,
+        settings: wyrtloom_fix_tests::settings,
+        needs: |_, _| Ok(vec![]),
+        messages: wyrtloom_fix_tests::messages,
+        construct: Construct::Listener(|values| Ok(Arc::new(wyrtloom_fix_tests::FixTests::new(values)))),
+    },
+    Builtin {
+        name: "wyrtloom-notify-webhook",
+        version: (0, 1, 0),
+        class: PluginClass::Unsafe,
+        settings: wyrtloom_notify_webhook::settings,
+        needs: |_, _| Ok(vec![Capability::Network(wyrtloom_notify_webhook::host().map_err(|e| anyhow!(e))?)]),
+        messages: wyrtloom_notify_webhook::messages,
+        construct: Construct::Listener(|values| Ok(Arc::new(wyrtloom_notify_webhook::NotifyWebhook::from_env(values).map_err(|e| anyhow!(e))?))),
+    },
+    Builtin {
+        name: "wyrtloom-journal",
+        version: (0, 1, 0),
+        class: PluginClass::Unsafe,
+        settings: wyrtloom_journal::settings,
+        needs: |_, settings| {
+            let values = serde_json::to_value(settings)?;
+            let file = wyrtloom_journal::file(values.as_object().unwrap_or(&Values::new())).map_err(|e| anyhow!(e))?;
+            Ok(vec![writes_beside(&file)?])
+        },
+        messages: wyrtloom_journal::messages,
+        construct: Construct::Listener(|values| Ok(Arc::new(wyrtloom_journal::Journal::new(values).map_err(|e| anyhow!(e))?))),
+    },
+    Builtin {
+        name: "plugin-bus-tokio",
+        version: (1, 0, 0),
+        class: PluginClass::Safe,
+        settings: || described("Message bus", "Brings plugins the messages they listen for, and tries again if one fails."),
+        needs: |_, _| Ok(vec![]),
+        messages: Messages::default,
+        construct: Construct::Bus(|board| Ok(Arc::new(LocalBus::new(board, Default::default())?))),
     },
 ];
 
@@ -319,19 +454,27 @@ fn writes_beside(path: &str) -> Result<Capability> {
     }))
 }
 
-/// A provider reaches the host in `[provider] base_url`, and must be the one that
-/// `[provider] name` says, since that name goes into the call logs.
+/// A provider reaches the host in each section that names it, `[provider]` first. One
+/// that no section names must not be enabled: its name goes into the call logs.
 fn provider_needs(wiring: &Wiring, name: &str) -> Result<Vec<Capability>> {
+    let sections = std::iter::once(&wiring.provider).chain(wiring.choices.iter().map(|c| &c.provider));
+    let mut needs = vec![];
+    for section in sections.filter(|p| p.name == name) {
+        let host = url::Url::parse(&section.base_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .context("[provider] base_url has no host")?;
+        let need = Capability::Network(host);
+        if !needs.contains(&need) {
+            needs.push(need);
+        }
+    }
     ensure!(
-        wiring.provider.name == name,
-        "[provider] name is '{}', but this plugin is the '{name}' provider",
+        !needs.is_empty(),
+        "[provider] name is '{}', but this plugin is the '{name}' provider, and no [[provider_choice]] names it",
         wiring.provider.name
     );
-    let host = url::Url::parse(&wiring.provider.base_url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_string))
-        .context("[provider] base_url has no host")?;
-    Ok(vec![Capability::Network(host)])
+    Ok(needs)
 }
 
 /// The plugins that `cfg` enables, each with its entry, once all of them pass. Nothing
@@ -344,8 +487,8 @@ fn verify<'a>(cfg: &'a Config, wiring: &Wiring) -> Result<(BootstrappedSystem, S
         let builtin =
             approve(entry, wiring).with_context(|| format!("plugin '{name}' refused"))?;
         let contract = builtin.construct.contract();
-        let many = matches!(builtin.construct, Construct::Check(_));
-        if let Some(other) = selected.iter().find(|(b, _)| !many && b.construct.contract() == contract) {
+        let one = !builtin.construct.is_shared();
+        if let Some(other) = selected.iter().find(|(b, _)| one && b.construct.contract() == contract) {
             bail!("plugins '{}' and '{name}' both provide {contract}; enable only one", other.0.name);
         }
         selected.push((builtin, entry));
@@ -365,8 +508,19 @@ fn verify<'a>(cfg: &'a Config, wiring: &Wiring) -> Result<(BootstrappedSystem, S
             ensure!(provides(contract), "[check] needs an enabled [[plugin]] that provides {contract}");
         }
     }
+    for (what, section) in sections(wiring) {
+        ensure!(
+            provider_named(&selected, &section.name).is_some(),
+            "{what} needs an enabled [[plugin]] that is the '{}' provider",
+            section.name
+        );
+    }
+    if let Some((listener, _)) = selected.iter().find(|(b, _)| matches!(b.construct, Construct::Listener(_))) {
+        ensure!(provides("wyrtloom.bus"), "plugin '{}' needs an enabled [[plugin]] that provides wyrtloom.bus", listener.name);
+    }
+    topics(cfg)?;
     // Locks and branches cannot hold an agent that has a terminal of its own.
-    let runs_commands = runs_commands(&selected, wiring);
+    let runs_commands = selected.iter().any(|(b, _)| b.runs_commands(wiring));
     ensure!(
         !runs_commands || cfg.worker.parallel == 1,
         "[worker] parallel must be 1 with a provider that can run commands"
@@ -384,18 +538,50 @@ type Selected<'a> = Vec<(&'static Builtin, &'a PluginEntry)>;
 const REQUIRED: [&str; 5] =
     ["wyrtloom.kanban", "wyrtloom.provider", "wyrtloom.logger", "wyrtloom.sandbox", "wyrtloom.escalation"];
 
-fn runs_commands(selected: &Selected, wiring: &Wiring) -> bool {
-    selected.iter().any(|(b, _)| {
-        matches!(b.construct, Construct::Provider(_))
-            && (b.needs)(wiring, &Settings::new()).is_ok_and(|n| n.contains(&Capability::Shell))
-    })
+impl Builtin {
+    /// Whether it is a provider that is an agent with a terminal.
+    fn runs_commands(&self, wiring: &Wiring) -> bool {
+        matches!(self.construct, Construct::Provider(..))
+            && (self.needs)(wiring, &Settings::new()).is_ok_and(|n| n.contains(&Capability::Shell))
+    }
+}
+
+/// Where the config says which provider runs cards, each with a name for errors.
+fn sections(wiring: &Wiring) -> impl Iterator<Item = (String, &ProviderSection)> {
+    let choices = wiring.choices.iter().map(|c| (format!("[[provider_choice]] '{}'", c.id), &c.provider));
+    std::iter::once(("[provider]".to_string(), &wiring.provider)).chain(choices)
+}
+
+fn provider_named(selected: &Selected, name: &str) -> Option<&'static Builtin> {
+    selected.iter().map(|(b, _)| *b).find(|b| matches!(b.construct, Construct::Provider(n, _) if n == name))
+}
+
+/// The usual provider, and then each that a card may choose.
+fn open_providers(selected: &Selected, wiring: &Wiring) -> Result<Vec<Provider>> {
+    let ids = std::iter::once(None).chain(wiring.choices.iter().map(|c| Some(c.id.clone())));
+    let open = |(id, (what, section)): (_, (String, &ProviderSection))| {
+        let builtin = provider_named(selected, &section.name);
+        let Some((builtin, Construct::Provider(_, open))) = builtin.map(|b| (b, &b.construct)) else {
+            bail!("no enabled [[plugin]] provides wyrtloom.provider for {what}");
+        };
+        Ok(Provider {
+            info: ProviderInfo {
+                id,
+                name: section.name.clone(),
+                model: section.model.clone(),
+                runs_commands: builtin.runs_commands(wiring),
+            },
+            section: section.clone(),
+            provider: open(section).with_context(|| format!("plugin '{}' failed to start for {what}", builtin.name))?,
+        })
+    };
+    ids.zip(sections(wiring)).map(open).collect()
 }
 
 /// Verify the plugins `cfg` enables and, only once all of them pass, construct
 /// them. Any mismatch is an error; there is no fallback set.
 pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugins)> {
     let (sys, selected) = verify(cfg, wiring)?;
-    let runs_commands = runs_commands(&selected, wiring);
     /// The one selected constructor of a kind, or an error naming the contract.
     macro_rules! constructor {
         ($kind:ident, $contract:literal) => {
@@ -409,7 +595,6 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
         };
     }
     let kanban = constructor!(Kanban, "wyrtloom.kanban");
-    let provider = constructor!(Provider, "wyrtloom.provider");
     let logger = constructor!(Logger, "wyrtloom.logger");
     let sandbox = constructor!(Sandbox, "wyrtloom.sandbox");
     let escalation = constructor!(Escalation, "wyrtloom.escalation");
@@ -430,12 +615,35 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
     // Before anything else: opening the frontend's audit log writes to its anchor,
     // which must not happen under a runtime that is already using it.
     let lock = serving.then(|| lock_board(wiring)).transpose()?;
+    // First, so that a missing API key is reported before databases are created.
+    let providers = open_providers(&selected, wiring)?;
+    let kanban = start(kanban, wiring)?;
+    let mut members = vec![];
+    let mut bus = None;
+    for (builtin, entry) in selected.iter().filter(|_| serving) {
+        let failed = || format!("plugin '{}' failed to start", builtin.name);
+        match &builtin.construct {
+            Construct::Listener(open) => {
+                let messages = (builtin.messages)();
+                members.push(Member {
+                    name: builtin.name.into(),
+                    listener: open(&plugin_values(entry)?).with_context(failed)?,
+                    allowed: entry.listens.clone(),
+                    // What it never declared is not its to use, whatever the config says.
+                    rights: messages.uses.iter().filter(|r| entry.may.contains(r)).copied().collect(),
+                    messages,
+                })
+            }
+            Construct::Bus(open) => bus = Some(open(kanban.clone()).with_context(failed)?),
+            _ => {}
+        }
+    }
     let plugins = Plugins {
         lock,
-        runs_commands,
-        // First, so that a missing API key is reported before databases are created.
-        provider: start(provider, wiring)?,
-        kanban: start(kanban, wiring)?,
+        members,
+        bus,
+        providers,
+        kanban,
         logger: start(logger, wiring)?,
         sandbox: start(sandbox, wiring)?,
         escalation: start(escalation, wiring)?,
@@ -443,7 +651,7 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
             .filter(|_| serving)
             .map(|w| start(w, wiring))
             .transpose()?,
-        checkers: if serving && cfg.check.enabled { checkers(cfg, wiring)? } else { vec![] },
+        checkers: if serving && cfg.check.enabled { allowed_checkers(cfg, wiring)? } else { vec![] },
         frontend: frontend
             .filter(|_| serving)
             .map(|(name, open, settings)| {
@@ -452,6 +660,43 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
             .transpose()?,
     };
     Ok((sys, plugins))
+}
+
+/// The checkers that may hear of finished work, which is how they come to check it.
+fn allowed_checkers(cfg: &Config, wiring: &Wiring) -> Result<Vec<Arc<dyn Checker>>> {
+    let mut cfg = cfg.clone();
+    cfg.plugins.retain(|e| gate_listening(e).is_some_and(|l| l != Listening::Off));
+    checkers(&cfg, wiring)
+}
+
+/// How far the entry's plugin has a say about finished work. `None` if it wants none.
+fn gate_listening(entry: &PluginEntry) -> Option<Listening> {
+    let builtin = CATALOG.iter().find(|b| b.name == entry.manifest.name)?;
+    let listens = (builtin.messages)().listens;
+    listens.iter().find(|l| l.answers).map(|l| listening(l, &entry.listens))
+}
+
+fn is_checker(entry: &PluginEntry) -> bool {
+    entry.enabled && CATALOG.iter().any(|b| b.name == entry.manifest.name && matches!(b.construct, Construct::Check(_)))
+}
+
+/// Whether work has to be checked before it can be merged without a second yes.
+pub fn checks_required(cfg: &Config) -> bool {
+    cfg.plugins.iter().any(|e| is_checker(e) && gate_listening(e) == Some(Listening::Required))
+}
+
+/// Checks that people turned on and that cannot happen, as the checker may not listen.
+/// Leaving them out without a word would make work look better than it is.
+pub fn standing(cfg: &Config) -> Vec<Answered> {
+    let unheard = |e: &&PluginEntry| cfg.check.enabled && is_checker(e) && gate_listening(e) == Some(Listening::Off);
+    let answer = |e: &PluginEntry| Answered {
+        listener: e.manifest.name.clone(),
+        stand: Stand::Missing,
+        reason: "It may not listen for finished work, so nothing was tested. An Admin can allow it in Settings.".into(),
+        advice: String::new(),
+        required: true,
+    };
+    cfg.plugins.iter().filter(unheard).map(answer).collect()
 }
 
 /// The checkers that `cfg` enables and allows.
@@ -547,6 +792,39 @@ pub fn policy_of(capabilities: &[Capability]) -> SecurityPolicy {
     policy
 }
 
+// ── Messages: see docs/plugin-messages.md ───────────────────────────────────
+
+/// What is published under `cfg`.
+pub fn topics(cfg: &Config) -> Result<Topics> {
+    let on = |b: &&Builtin| cfg.plugins.iter().any(|e| e.enabled && e.manifest.name == b.name);
+    Topics::of(CATALOG.iter().filter(on).map(|b| (b.name, (b.messages)()))).map_err(|e| anyhow!(e))
+}
+
+/// What a person should know about the listeners of the plugins that are on.
+pub fn notes(cfg: &Config) -> Result<Vec<String>> {
+    let topics = topics(cfg)?;
+    let mut notes = vec![];
+    for entry in cfg.plugins.iter().filter(|p| p.enabled) {
+        let name = &entry.manifest.name;
+        let Some(builtin) = CATALOG.iter().find(|b| b.name == name) else { continue };
+        let listens = (builtin.messages)().listens;
+        for listen in &listens {
+            if listening(listen, &entry.listens) == Listening::Off {
+                notes.push(format!("{name} would like to listen for {}; allow it in Settings", listen.topic));
+            } else if let Some(problem) = topics.problem(listen) {
+                notes.push(format!("{name} listens for {} in vain: {problem}", listen.topic));
+            }
+        }
+        for right in (builtin.messages)().uses.iter().filter(|r| !entry.may.contains(r)) {
+            notes.push(format!("{name} would like to {}; turn it off and on in Settings to allow that", right.in_words()));
+        }
+        for allowed in entry.listens.iter().filter(|a| !listens.iter().any(|l| l.topic == a.topic)) {
+            notes.push(format!("{name} may listen for {}, but does not", allowed.topic));
+        }
+    }
+    Ok(notes)
+}
+
 // ── For settings: see settings.rs ───────────────────────────────────────────
 
 /// Whether a host could start with `cfg`. Nothing is opened.
@@ -558,8 +836,10 @@ pub fn could_boot(cfg: &Config, wiring: &Wiring) -> Result<()> {
 pub struct Known {
     pub contract: &'static str,
     pub settings: Described,
+    pub messages: Messages,
     /// An entry for it that is off and asks for nothing.
     pub entry: PluginEntry,
+    shared: bool,
 }
 
 impl Builtin {
@@ -570,6 +850,7 @@ impl Builtin {
         Known {
             contract,
             settings: (self.settings)(),
+            messages: (self.messages)(),
             entry: PluginEntry {
                 manifest: PluginManifest {
                     name: self.name.into(),
@@ -580,7 +861,10 @@ impl Builtin {
                 },
                 enabled: false,
                 settings: Settings::new(),
+                listens: vec![],
+                may: vec![],
             },
+            shared: self.construct.is_shared(),
         }
     }
 }
@@ -592,7 +876,7 @@ impl Known {
 
     /// Whether only one plugin may provide its contract.
     pub fn is_exclusive(&self) -> bool {
-        self.contract != "wyrtloom.check"
+        !self.shared
     }
 }
 
@@ -642,6 +926,7 @@ mod tests {
             kanban_db: None,
             logger_db: None,
             provider: cfg.provider.clone(),
+            choices: cfg.choices.clone(),
             projects: cfg.projects.clone(),
             interactive: false,
             mode: Mode::Demo,
@@ -724,15 +1009,15 @@ mod tests {
     fn a_duplicate_provider_of_a_contract_is_refused() {
         let cfg = config(&format!(
             "{SHIPPED}\n{}",
-            "[[plugin]]\nname = \"plugin-bus-tokio\"\nversion = \"0.1.0\"\nclass = \"safe\"\nimplements = [{ contract = \"wyrtloom.bus\", version = \"0.1.0\" }]\n"
+            "[[plugin]]\nname = \"plugin-bus-tokio\"\nversion = \"1.0.0\"\nclass = \"safe\"\nimplements = [{ contract = \"wyrtloom.bus\", version = \"1.0.0\" }]\n"
         ));
         assert_refused(&cfg, &in_memory(&cfg), "both provide wyrtloom.bus");
     }
 
     #[test]
     fn misdescribing_a_plugin_is_refused() {
-        let version = edited("version      = \"0.6.0\"", "version = \"0.4.0\"");
-        assert_refused(&version, &in_memory(&version), "version must be 0.6.0");
+        let version = edited("version      = \"0.7.0\"", "version = \"0.4.0\"");
+        assert_refused(&version, &in_memory(&version), "version must be 0.7.0");
 
         // "safe" skips the capability gate, so this is the lie that matters.
         let class = edited(
@@ -741,7 +1026,7 @@ mod tests {
         );
         assert_refused(&class, &in_memory(&class), "class must be Unsafe");
 
-        let contract = edited("\"wyrtloom.bus\"", "\"wyrtloom.users\"");
+        let contract = edited("\"wyrtloom.bus\", version = \"1.0.0\"", "\"wyrtloom.users\", version = \"0.1.0\"");
         assert_refused(&contract, &in_memory(&contract), "implements must be exactly wyrtloom.bus");
     }
 
@@ -1012,5 +1297,65 @@ mod tests {
         drop(held);
         assert!(lock_board(&wiring).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const CHOICE: &str = "[[provider_choice]]\nid = \"small\"\nname = \"ollama\"\nbase_url = \"http://127.0.0.1:1\"\nmodel = \"m2\"\n";
+
+    #[test]
+    fn a_card_may_choose_what_the_config_offers() {
+        // Another model of the same provider, on another host.
+        let cfg = edited("capabilities = [{ kind = \"network\", target = \"localhost\" }]", "capabilities = [{ kind = \"network\", target = \"localhost\" }, { kind = \"network\", target = \"127.0.0.1\" }]");
+        let cfg = Config { choices: config(&format!("{SHIPPED}\n{CHOICE}")).choices, ..cfg };
+        let (_, plugins) = boot(&cfg, &in_memory(&cfg)).unwrap();
+        let shown: Vec<_> = plugins.providers.iter().map(|p| (p.info.id.as_deref(), p.info.model.as_str(), p.info.runs_commands)).collect();
+        assert_eq!(shown, [(None, "llama3.2:3b", false), (Some("small"), "m2", false)]);
+
+        let cfg = config(&format!("{SHIPPED}\n{CHOICE}"));
+        assert_refused(&cfg, &in_memory(&cfg), "must cover");
+        let cfg = config(&format!("{SHIPPED}\n{}", CHOICE.replace("ollama", "nous")));
+        assert_refused(&cfg, &in_memory(&cfg), "[[provider_choice]] 'small' needs an enabled [[plugin]] that is the 'nous' provider");
+    }
+
+    #[test]
+    fn a_choice_that_runs_commands_also_allows_only_one_card_at_a_time() {
+        let hermes = CHOICE.replace("ollama", "hermes").replace("127.0.0.1", "localhost");
+        let text = SHIPPED
+            .replace("enabled      = false\nname         = \"wyrtloom-provider-hermes\"", "name = \"wyrtloom-provider-hermes\"")
+            .replace("allow_shell = false", "allow_shell = true")
+            .replace("parallel = 1", "parallel = 2");
+        let cfg = config(&format!("{text}\n{hermes}"));
+        assert_refused(&cfg, &in_memory(&cfg), "parallel must be 1");
+    }
+
+    #[test]
+    fn plugins_that_listen_need_the_bus() {
+        let clock = "[[plugin]]\nname = \"wyrtloom-clock\"\nversion = \"0.1.0\"\nclass = \"safe\"\nimplements = [{ contract = \"wyrtloom.listener\", version = \"0.1.0\" }]\n";
+        let cfg = config(&format!("{SHIPPED}\n{clock}"));
+        assert!(could_boot(&cfg, &in_memory(&cfg)).is_ok());
+        let off = SHIPPED.replace("name       = \"plugin-bus-tokio\"", "enabled = false\nname = \"plugin-bus-tokio\"");
+        let cfg = config(&format!("{off}\n{clock}"));
+        assert_refused(&cfg, &in_memory(&cfg), "needs an enabled [[plugin]] that provides wyrtloom.bus");
+    }
+
+    #[test]
+    fn what_plugins_publish_and_want_to_hear_fits_together() {
+        let all = Topics::of(CATALOG.iter().map(|b| (b.name, (b.messages)()))).unwrap();
+        for builtin in CATALOG {
+            for listen in (builtin.messages)().listens {
+                assert_eq!(all.problem(&listen), None, "{} {}", builtin.name, listen.topic);
+            }
+        }
+    }
+
+    #[test]
+    fn a_checker_that_may_not_listen_leaves_a_gap_that_is_shown() {
+        let text = SHIPPED.replace("enabled      = false\nmax_minutes", "enabled = true\nmax_minutes")
+            .replace("enabled      = false\nimplements   = [{ contract = \"wyrtloom.check\"", "implements = [{ contract = \"wyrtloom.check\"");
+        let cfg = config(&text);
+        assert!(standing(&cfg).is_empty() && checks_required(&cfg));
+        let start = text.find("listens      =").unwrap();
+        let end = start + text[start..].find('\n').unwrap();
+        let cfg = config(&format!("{}{}", &text[..start], &text[end..]));
+        assert!(standing(&cfg)[0].needs_confirmation() && !checks_required(&cfg));
     }
 }

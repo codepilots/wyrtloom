@@ -1,6 +1,7 @@
 # Messages between plugins
 
-**Status: design, not built** (2026-12-12). It would replace the `wyrtloom.bus` contract, which nothing uses today.
+**Status: built** (2026-12-12), with [ten plugins](#the-ten-plugins) that use it. Not built: live updates of the dashboard, and telling a listener that it
+missed messages. Nothing is agreed to by itself: each plugin starts to hear something only after a person's yes.
 
 A plugin says which messages it publishes and which it listens for. The host connects them. Neither the core nor the publisher has to know
 who listens. There are two kinds:
@@ -12,7 +13,7 @@ who listens. There are two kinds:
 | If a listener fails | The publisher does not notice. The listener gets the message again | What the publisher declared: hold, or go on |
 | Good for | Notifications, live pages, follow-up work | Tests, reviews, secret scans, approvals |
 
-In code a checkpoint is a `Gate`, as `Checkpoint` already means a card's saved conversation.
+In code a checkpoint is a `Gate`, as `Checkpoint` already means a card's saved conversation. For now only the core can publish one.
 
 ## Main decisions
 
@@ -48,6 +49,7 @@ pub fn messages() -> Messages {
             Listen::answers("work.finished", (1, 0), "Runs the project's tests."),
             Listen::to("work.merged", (1, 0), "Runs all tests on the merged work."),
         ],
+        uses: vec![Right::Cards, Right::Work],
     }
 }
 ```
@@ -59,13 +61,22 @@ Kinds: `Card`, `Project`, `Commit`, `Number`, `Flag`, `Choice(words)`.
   raises the minor number. Removing one or changing what it means raises the major number.
 - Two plugins may publish the same topic, such as two kinds of workspace, only if they define it alike. Otherwise the host does not start.
 - Names starting with `card.` and `work.` belong to the core.
+- **`uses`** is what else the plugin needs from the host. A person agrees to each:
+
+| Right | In the config | Lets a plugin |
+|---|---|---|
+| `Cards` | `cards` | Read cards, with what was asked and answered |
+| `Work` | `work` | Read what agents changed |
+| `Tests` | `tests` | Run a project's tests |
+| `Propose` | `propose` | Put cards on the board. They wait until a person runs them |
+| `Ask` | `ask` | Run cards of its own to judge finished work, which costs model calls |
 
 ### The core's own messages
 
 | Topic | Kind | Carries | When |
 |---|---|---|---|
 | `card.changed` | Announcement | card, state | A card moves, including to Blocked |
-| `work.finished` | Checkpoint: waits 15 minutes, then holds | card, project, commit, part (flag) | The agent says it is done, before anyone is asked to merge |
+| `work.finished` | Checkpoint: waits 15 minutes, then goes on without those that are not required | card, project, commit | The agent says it is done, before anyone is asked to merge. Not for parts: their work is judged with the whole |
 | `work.merged` | Announcement | card, project, commit | A person merged a card's work |
 
 The tests belong to `work.finished` and not to the moment of merging. Then the agent still has its conversation, and nobody waits for tests after
@@ -82,18 +93,18 @@ At startup the host compares all declarations:
 | A listener nobody has agreed to | Starts with that listener off, and says so |
 | A topic nobody listens to | Nothing. That is normal |
 
-What you agreed to is in the config, so a new version of a plugin cannot quietly listen to more:
+What you agreed to is in the config, so a new version of a plugin cannot quietly listen to more. A higher version or a wish to answer needs a new yes:
 
 ```toml
 [[plugin]]
 name    = "wyrtloom-check-python"
 listens = [
   { topic = "work.finished", version = "1.0", answers = true, required = true },
-  { topic = "work.merged", version = "1.0" },
 ]
+may = ["cards", "work"]
 ```
 
-The Settings page shows this per plugin as "Publishes" and "Listens for". Turning on a listener asks first, like the permissions it already
+The Settings page shows this for each plugin. A listener that answers is required unless you choose otherwise. Turning on a listener asks first, like the permissions it already
 asks about. So does removing "required", or turning off a required plugin.
 
 ## The format
@@ -118,12 +129,12 @@ asks about. So does removing "required", or turning off a required plugin.
 2. Each listener has a thread and a saved position. The position moves on after the listener returns without an error.
 3. After an error the host tries again with growing pauses, five times. Then it skips the message, logs it, and shows the listener as failing in Settings.
 4. After a restart each listener goes on from its position. A new one starts with what happens from then on, not with the past.
-5. Messages are deleted after 30 days. If a listener was off for longer, it is told that it missed some and should look at the board.
+5. Messages are deleted after 30 days. A listener that was off for longer misses those, and is not told.
 
 A listener must not rely on the message for what is true now: by the time it arrives the card may have moved. It looks at the board.
 
 **Loops.** A message published while handling another gets its `cause` and one more hop. After three hops, the limit in the Specification, it is
-logged and not delivered. Loops that go through a card are held by the limits on cards, below.
+not published, and the publisher gets the error. A plugin can publish 60 messages a minute. Loops that go through a card are held by the limits on cards, below.
 
 ## Checkpoints
 
@@ -134,6 +145,7 @@ Each listener gives one answer:
 | **Pass** | Nothing is in the way |
 | **Concern** (reason, advice) | Goes back to the agent while it may still try. After that it is shown, and one click merges |
 | **Object** (reason, advice) | The same, but merging it needs a second yes |
+| *No answer*, from a required listener | Merging needs a second yes |
 | **Ask a card** (a proposed card) | The answer needs a model. See [Cards from plugins](#cards-from-plugins) |
 | **Not mine** | For example a project without Python. Nothing is in the way, and the card shows that this listener did not look |
 
@@ -143,7 +155,10 @@ This covers today's results: Good, Weak, and Failing or Not checked.
   The limit `send_back` counts for all of them together, so ten listeners do not mean twenty rounds.
 - **Answers are saved with the card and the commit.** After a crash, only listeners that have not answered for that commit are asked again.
   An answer for an older commit counts for nothing.
-- A person sees who said what, and can override an objection. The board records who did.
+- A person sees who said what, and can override an objection. The board records who did, and the merge commit names the plugins that objected
+  (`Wyrtloom-Merged-Despite`).
+- **Only the outcome is merged.** Before anyone is asked, the agent's steps are made into one commit. Otherwise a password that an agent wrote and
+  took out again would be merged in the steps between, where nobody looks.
 - Reason and advice are free text, as people and agents must read them. They go through the same cleaning as check results, are shown as
   text, and reach the agent marked as data.
 - A person can stop the card while it waits. The listener is told through `stop`, as checks are today.
@@ -168,30 +183,67 @@ of failing tests and new cards ends.
 
 A review card may only read. It changes no files, so it never reaches `work.finished`, and reviews are not reviewed.
 
-**Permission.** "May propose cards" is a right of its own for each plugin. A person approves every card until they allow that plugin to go ahead, whatever
-`[delegation] mode` says. For reviews that is worth allowing, as otherwise each finished card brings an extra question.
+**A follow-up** is put in Backlog and waits until a person runs it. A plugin can put up three for each message, and a message that comes twice does not bring a
+second card. It counts in the tree of the card that caused it, so a chain of repairs ends.
+
+**Permission.** The two kinds are rights of their own, `ask` and `propose`. A person agrees once for each plugin.
 
 The core's own inspection of untested code calls the model directly today. It could become such a card later.
 
 ## In code
 
+| Part | Where | Does |
+|---|---|---|
+| `messages` | core | The format, declarations, and the trait `MessageStore` that a board implements |
+| `listener` | core, contract `wyrtloom.listener` 0.1.0 | What a plugin implements, and the `Host` that it is lent |
+| `bus` | core, contract `wyrtloom.bus` 1.0.0 | `MessageBus`: carries announcements |
+| `hub` | core | Decides who may hear, publish and answer. Asks the listeners and adds up their answers |
+| `plugin-bus-tokio` | plugin | Delivers inside one process. The board keeps the messages |
+
 ```rust
 pub trait Listener: Send + Sync {
-    fn hear(&self, message: &Message, bus: &dyn Publisher) -> Result<(), ListenError>;
-    fn answer(&self, gate: &Message, stop: &dyn Fn() -> bool) -> Result<Answer, ListenError>;
+    fn start(&self, host: &dyn Host) {}
+    fn hear(&self, message: &Message, host: &dyn Host) -> Result<(), ListenError>;
+    fn answer(&self, gate: &Message, host: &dyn Host, stop: &dyn Fn() -> bool) -> Result<Answer, ListenError>;
+    fn judge(&self, gate: &Message, said: &str, host: &dyn Host) -> Result<Answer, ListenError>;
 }
 ```
 
-`Publisher` belongs to one plugin and takes only topics that plugin declared. The trait `MessageBus` is replaced, and its contract becomes 1.0.0, so that an old
-bus plugin is refused and not half used. `plugin-bus-tokio` becomes the part that delivers. Storing is the board's job.
+All have defaults, so a plugin writes only what it needs. `Host` offers `publish`, `card`, `cards`, `work`, `text`, `test`, `propose` and `wait`. Each call is checked
+against what the plugin declared and a person agreed to. For tests there is `listener::FakeHost`, with the feature `testing`.
 
-`BootstrapBus` can go: its one message, "startup complete", has no listener.
+The old contract 0.1.0, which nothing used, is gone, and `BootstrapBus` with it.
 
-### Moving the checks
+### The checks
 
-`Checker` stays as it is, with `run`, `try_out` and `prepare`. The host's existing check code becomes one listener for `work.finished` that asks the
-right checker. So no language plugin changes, and the report on the card stays. The agent's tools `check` and `run` stay direct calls.
-**This move is the test of the design:** all existing tests for checks must pass unchanged.
+`Checker` stays as it is, and the pipeline still calls it directly, as the report goes on the card and into the project. But it follows the same rules: without your
+yes to `work.finished`, the Python plugin runs no checks, and then finished work says so and needs a second yes. If it is not required, Failing or Not checked
+no longer asks for that second yes.
+
+## The ten plugins
+
+Each is a repository of its own beside this one, named `wyrtloom-…`, and off until you turn it on in Settings.
+
+| Plugin | Hears | Does |
+|---|---|---|
+| `clock` | – | Announces `clock.tick` |
+| `stall-watch` | `clock.tick` | Announces `watch.stalled` for cards that stand still |
+| `secret-scan` | `work.finished` (answers) | Objects to passwords and keys. Announces `secrets.found` |
+| `protected-paths` | `work.finished` (answers) | Objects if certain files changed, such as CI settings |
+| `dependency-guard` | `work.finished` (answers) | Names new packages |
+| `review-tests` | `work.finished` (answers) | Has a second agent judge new tests, by a card |
+| `recheck-merged` | `work.merged` | Runs the tests again. Announces `tests.failed` or `tests.passed` |
+| `fix-tests` | `tests.failed` | Puts a repair card on the board |
+| `notify-webhook` | `card.changed`, `watch.stalled`, `secrets.found`, `tests.failed` | Sends a line to a chat |
+| `journal` | `work.merged` | Writes a line in a file |
+
+None knows another. They can be combined as you like: without `recheck-merged`, `fix-tests` starts, hears nothing, and Settings says so.
+
+**Trial, 2026-12-12.** All ten were turned on through the Settings page of a throwaway install, with a scripted stand-in for the model and a local address
+for notifications. Each did its part, including three in a row: a merge broke two tests, `recheck-merged` found that, `fix-tests` put up a card, and a
+notification went out. How well a real model judges tests was tried apart: [checks-research.md](checks-research.md#can-a-second-agent-find-tests-that-confirm-a-bug).
+
+To write one, see [writing-a-plugin.md](writing-a-plugin.md#10-a-plugin-that-listens).
 
 ## Security review
 
@@ -207,6 +259,7 @@ right checker. So no language plugin changes, and the report on the card stays. 
 | Advice carries orders for the agent, for example from a test's output | Marked as data, as today. This lowers the risk and does not remove it. The sandbox and the question before merging remain |
 | Endless or very many messages | Three hops, a limit on messages for each plugin and minute, deletion after 30 days |
 | A plugin runs up model costs | It gets no provider, only proposals, within the limits of the card's tree and after your yes |
+| A key or password is merged in a step that nobody sees | Only the outcome is merged |
 | A plugin gives a card wider access than its cause had | Its files must lie within those of the card that caused it, as for a split |
 | A listener's panic stops the host | Caught, and counted as an error |
 | The live page shows more than a person may see | The page gets ids only and loads the card with the person's own rights. The login is checked again while it is connected |
@@ -233,18 +286,9 @@ right checker. So no language plugin changes, and the report on the card stays. 
 
 The Kubernetes failure policy is taken from a third-party guide, not from its reference.
 
-## Steps
+## Not built
 
-1. **Declare and connect:** the format, `messages()`, the comparison at startup, agreement in the config, and Settings. Nothing is sent yet.
-2. **Checkpoints,** with the checks moved onto `work.finished`.
-3. **Cards for an answer, and the review of new tests** as second listener, which asks for a card. It shows whether two answers work together. Its own trial comes first: how often it finds a test
-   that confirms a bug, and how often it is wrong.
-4. **Announcements,** with live updates of the page as first listener.
-5. **All tests again after a merge,** which closes a gap: work checked on an older state of the project. Then follow-up cards, and notifications.
-
-Each step is useful alone, and we can stop after any of them.
-
-## Open questions
-
-1. **Follow-up cards** need room in a tree whose starting card is Done. Should they use what is left of its limits, or get a small allowance of their own?
-2. **How does a review card give a usable answer?** Its result is text today. A form that the plugin supplies would be safer to read.
+- **Live updates of the dashboard.** The page still asks the server every few seconds.
+- **Checkpoints of plugins' own.** The declaration exists, but only the core asks.
+- **Inspecting untested code by a card.** The core still calls the model for that itself.
+- A verdict in a fixed form. A judging card answers in text, which the plugin has to read. One that it cannot read counts as no answer.

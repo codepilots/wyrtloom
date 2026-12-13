@@ -2,6 +2,7 @@
 //! plugin. A plugin publishes a [`Settings`]; the host checks values against it and hands
 //! it to frontends as JSON Schema. See `docs/settings.md`.
 
+use crate::messages::{ListenInfo, Listening, TopicInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -208,6 +209,8 @@ pub struct Overview {
     /// The core's own, by table in the config.
     pub sections: Vec<Group>,
     pub plugins: Vec<PluginGroup>,
+    /// What the core publishes to plugins.
+    pub publishes: Vec<TopicInfo>,
     /// Whether the config differs from what the host runs with.
     pub restart_needed: bool,
 }
@@ -228,6 +231,10 @@ pub struct PluginGroup {
     pub enabled: bool,
     /// What it may do once enabled, in words.
     pub permissions: Vec<String>,
+    pub publishes: Vec<TopicInfo>,
+    pub listens: Vec<ListenInfo>,
+    /// What goes wrong with it in the running host.
+    pub trouble: Option<String>,
     /// Why a frontend cannot turn it on or off as things are.
     pub locked: Option<String>,
 }
@@ -247,6 +254,8 @@ pub struct Change {
 pub struct PluginChange {
     pub enabled: Option<bool>,
     pub settings: Values,
+    /// By topic. When a plugin is turned on, what is not named here is allowed.
+    pub listens: BTreeMap<String, Listening>,
 }
 
 #[derive(Error, Debug, PartialEq)]

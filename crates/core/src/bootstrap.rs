@@ -2,14 +2,12 @@
 ///
 /// Order is fixed; a failure at any stage halts with a logged reason.
 /// Security initialises first and verifies each subsequent stage.
-use crate::bus::{BootstrapBus, Event, MessageBus};
 use crate::plugin::{CoreContractVersions, LoadError, PluginClass, PluginManifest, PluginRegistry};
 use crate::security::{SecurityModule, SecurityPolicy};
 use std::sync::Arc;
 
 pub struct BootstrappedSystem {
     pub security: Arc<SecurityModule>,
-    pub bus: Arc<BootstrapBus>,
     pub contract_versions: Arc<CoreContractVersions>,
 }
 
@@ -59,7 +57,6 @@ impl Bootstrapper {
         let contract_versions = Arc::new(CoreContractVersions::v0_1());
 
         // Stage 3 — Bus primitive
-        let bus = Arc::new(BootstrapBus::new());
 
         // Stages 4-8: interfaces register (they are trait objects; we validate manifests here)
         let manifests = self.registry.manifests();
@@ -96,13 +93,7 @@ impl Bootstrapper {
                 .map_err(|e| BootstrapError::PluginLoad(LoadError::SecurityRejected(e.to_string())))?;
         }
 
-        // Publish boot-complete event
-        let _ = bus.publish(Event::new(
-            "wyrtloom.boot",
-            serde_json::json!({ "stage": "complete", "plugins": manifests.len() }),
-        ));
-
-        Ok(BootstrappedSystem { security, bus, contract_versions })
+        Ok(BootstrappedSystem { security, contract_versions })
     }
 }
 
@@ -279,15 +270,5 @@ mod tests {
         // With no plugins the log may be empty — but self_check must have run
         // without returning an error (we already asserted the overall Ok above).
         let _ = log; // suppress unused warning
-    }
-
-    #[test]
-    fn bootstrap_publishes_complete_event() {
-        let b = Bootstrapper::new();
-        let sys = b.run().unwrap();
-        let _rx = sys.bus.subscribe("wyrtloom.boot".into());
-        // The event was already sent before we subscribed — in a broadcast channel
-        // we won't receive it after the fact, but we can verify the bus is live.
-        let _ = sys.bus.publish(Event::new("probe", serde_json::json!({})));
     }
 }

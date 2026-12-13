@@ -178,6 +178,13 @@ pub trait Workspace: Send + Sync {
         message: &str,
     ) -> Result<(), WorkspaceError>;
 
+    /// Make one commit of all on the branch that is not in its target yet. Without it what
+    /// an agent wrote and took out again, such as a password, would be merged in the steps
+    /// between, where nobody looks. The default is for workspaces that keep no steps.
+    fn gather(&self, _branch: &Branch, _message: &str) -> Result<(), WorkspaceError> {
+        Ok(())
+    }
+
     /// What merging the branch would change. `None` if nothing.
     fn changes(&self, branch: &Branch) -> Result<Option<Changes>, WorkspaceError>;
 
@@ -374,8 +381,8 @@ pub enum MergeError {
     Board(#[from] KanbanError),
     #[error(transparent)]
     Workspace(#[from] WorkspaceError),
-    /// The check found something that a person must accept knowingly.
-    #[error("the check says: {0}; merging it has to be confirmed")]
+    /// The check or a plugin found something that a person must accept knowingly.
+    #[error("{0}; merging it has to be confirmed")]
     Unconfirmed(String),
 }
 
@@ -402,13 +409,19 @@ pub fn approve(
     // Parts are merged without a question, so this card is not one.
     let branch = Branch { project: work.project, card: id, parent: None };
     let mut message = message(&task.title, id);
+    if proposal.needs_confirmation() && !confirmed {
+        let held = proposal.answers.iter().filter(|a| a.needs_confirmation()).map(|a| format!("{}: {}", a.listener, a.reason));
+        let check = proposal.check.iter().filter(|c| c.needs_confirmation()).map(|c| format!("the check says: {}", c.verdict));
+        return Err(MergeError::Unconfirmed(check.chain(held).collect::<Vec<_>>().join("; ")));
+    }
+    let held: Vec<_> = proposal.answers.iter().filter(|a| a.needs_confirmation()).map(|a| a.listener.as_str()).collect();
+    if !held.is_empty() {
+        message.push_str(&format!("Wyrtloom-Merged-Despite: {}\n", held.join(", ")));
+    }
     let Some(check) = &proposal.check else {
         workspace.merge(&branch, &proposal.commit, &message)?;
         return Ok(board.accept_changes(id, question, actor)?);
     };
-    if check.needs_confirmation() && !confirmed {
-        return Err(MergeError::Unconfirmed(check.verdict.to_string()));
-    }
     message.push_str(&format!("Wyrtloom-Check: {}\n", check.summary()));
     match recorder {
         // Only what was checked may be recorded as checked.

@@ -27,7 +27,8 @@ contracts and their floor versions (from `CoreContractVersions::v0_1()`):
 | `wyrtloom.logger`      | `logger::CallLogger`                     | 0.1.0 | in-tree `plugin-logger-sqlite` |
 | `wyrtloom.sandbox`     | `sandbox::SandboxRuntime`                | 0.1.0 | in-tree `plugin-sandbox-wasmtime` |
 | `wyrtloom.escalation`  | `escalation::HumanEscalation`            | 0.1.0 | in-tree `plugin-escalation-cli` |
-| `wyrtloom.bus`         | `bus::MessageBus`                        | 0.1.0 | in-tree `plugin-bus-tokio` |
+| `wyrtloom.bus`         | `bus::MessageBus`                        | 1.0.0 | in-tree `plugin-bus-tokio` |
+| `wyrtloom.listener`    | `listener::Listener`                     | 0.1.0 | `wyrtloom-clock` (smallest), `wyrtloom-secret-scan` |
 
 The trait you implement defines your whole public surface. For example a storage
 plugin implements:
@@ -552,3 +553,44 @@ with the host as in §8, using
 `implements: vec![("wyrtloom.persistence".into(), SemVer::new(0, 1, 0))]`,
 `class: PluginClass::Safe` and `capabilities: vec![]` (a pure in-memory store
 touches nothing, so it is Safe with no capabilities).
+
+---
+
+## 10. A plugin that listens
+
+Implement `wyrtloom.listener` if your plugin acts on what happens, or judges work. This is all of one that asks for a second yes when a card changes more than 20 files:
+
+```rust
+use wyrtloom_core::listener::{Answer, Host, ListenError, Listener};
+use wyrtloom_core::messages::{Listen, Message, Messages, Right};
+
+pub fn messages() -> Messages {
+    Messages {
+        listens: vec![Listen::answers("work.finished", (1, 0), "Counts the files that were changed.")],
+        uses: vec![Right::Work],
+        ..Default::default()
+    }
+}
+
+pub struct Large;
+
+impl Listener for Large {
+    fn answer(&self, gate: &Message, host: &dyn Host, _stop: &dyn Fn() -> bool) -> Result<Answer, ListenError> {
+        let work = host.work(gate.card().ok_or("the message names no card")?)?;
+        Ok(match work.files.len() {
+            0..=20 => Answer::Pass,
+            n => Answer::Object { reason: format!("It changes {n} files."), advice: None },
+        })
+    }
+}
+```
+
+- Declare everything in `messages()`. The host refuses what is not there, or what a person has not agreed to.
+- Give `advice` only if the agent can do something about it. With advice the work goes back to the agent first.
+- Return an error if you could not tell. Do not return `Pass`.
+- `hear` can be called twice with the same message. An error brings the message again, so return one only if trying again may help.
+- **Do not call a model.** Answer `Ask` with a card, and read what it said in `judge`. See `wyrtloom-review-tests`.
+- Test with `listener::FakeHost`: add `wyrtloom-core` with `features = ["testing"]` under `[dev-dependencies]`.
+- For the host, add an entry with `Construct::Listener` to the catalog in `src/plugins.rs`.
+
+The rules behind this are in [plugin-messages.md](plugin-messages.md).

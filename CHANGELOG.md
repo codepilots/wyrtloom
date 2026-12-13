@@ -2,6 +2,22 @@
 
 ---
 
+## Plugins work together by messages, and cards choose their provider (2026-12-12)
+
+- **Plugins publish and hear messages.** Announcements are kept with the change they report, and delivered at least once, also after a restart. Before
+  work goes to a person, plugins can object to it, raise a concern, or ask for a card that judges it. A person can always override. Design: `docs/plugin-messages.md`.
+- **A person agrees to each topic and right** in Settings. They are kept as `listens` and `may` in `wyrtloom.toml`.
+- **Ten new plugins:** clock, stall-watch, secret-scan, protected-paths, dependency-guard, review-tests, recheck-merged, fix-tests, notify-webhook, journal.
+- **A card can name its provider.** Others are set up as `[[provider_choice]]`. See `docs/runtime.md`.
+- **Only the outcome of an agent's steps is merged.** Before, something that an agent wrote and took out again, such as a password, stayed in the
+  history of `wyrtloom/main`. New in the contract `wyrtloom.workspace`: `gather`.
+- New contract `wyrtloom.listener` 0.1.0. **Breaking:** `wyrtloom.bus` 1.0.0 replaces 0.1.0, which nothing used, and `BootstrapBus` is gone. `wyrtloom.kanban` 0.7.0.
+
+**To update:** in `wyrtloom.toml`, set `plugin-kanban-sqlite` to 0.7.0 and `plugin-bus-tokio` to 1.0.0, each in `version` and `implements`. With checks on, let
+`wyrtloom-check-python` hear `work.finished`, or no checks run. An older Wyrtloom does not start with the new config.
+
+---
+
 ## Agents can see why a test fails (2026-12-12)
 
 - **New tool `run`**, with checks on: a short program in the project's language, in the same sandbox as the tests. New in the contract
