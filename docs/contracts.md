@@ -230,7 +230,7 @@ pub enum KanbanError {
 
 - **Contract id / version:** `wyrtloom.provider` — `0.1.0`
 - **Source:** `provider.rs`
-- **Implemented by:** `plugin-provider-ollama` (default, local), `wyrtloom-provider-nous`, `wyrtloom-provider-hermes`
+- **Implemented by:** `plugin-provider-ollama` (default, local), `wyrtloom-provider-nous`, `wyrtloom-provider-claude`, `wyrtloom-provider-claude-plan`, `wyrtloom-provider-hermes`
 
 ### Trait
 
@@ -285,6 +285,7 @@ pub enum ProviderError {
     BudgetExceeded,
     Transport(String),
     Provider(String),
+    UsedUp,                      // no credit left; a card may go on at the next provider
 }
 ```
 
@@ -293,6 +294,7 @@ pub enum ProviderError {
 - Respect the supplied `max_output_tokens` budget.
 - Return a `Usage` conforming to the core cost-model schema even when cost is unknown
   (`cost` may be `None`; token counts may not be omitted).
+- Return `UsedUp` only if there is no credit left, never for a wrong key or a limit that a person set at the provider: it can send work to another provider.
 - Surface failures through the **typed** `ProviderError` variants — never opaque panics.
 
 ---

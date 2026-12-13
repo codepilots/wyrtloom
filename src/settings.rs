@@ -7,12 +7,12 @@ use std::sync::{Arc, Mutex};
 use anyhow::{anyhow, ensure, Result};
 use serde_json::Value;
 use wyrtloom_config::sections::{self, plugin_values, SECTIONS};
-use wyrtloom_config::{Config, PluginEntry, ProviderChoice, ProviderSection, SecuritySection};
+use wyrtloom_config::{Config, PluginEntry, ProviderChoice, ProviderPlace, ProviderSection, SecuritySection};
 use wyrtloom_core::check;
 use wyrtloom_core::bus::MessageBus;
 use wyrtloom_core::messages::{self, in_words as version, listening, Allowed, Listen, ListenInfo, Listening};
 use wyrtloom_core::plugin::Capability;
-use wyrtloom_core::settings::{Change, Group, ModelChoice, ModelsOffered, Overview, PluginGroup, SettingsError, SettingsStore, Values};
+use wyrtloom_core::settings::{Change, Group, ModelChoice, ModelPlace, ModelsOffered, Overview, PluginGroup, SettingsError, SettingsStore, Values};
 use wyrtloom_core::workspace::{mark_invisible, Workspace};
 
 use crate::plugins::{self, allows, catalog, needs, policy_of, Known, Mode, Wiring};
@@ -113,6 +113,16 @@ impl SettingsStore for HostSettings {
                     address: without_credentials(&c.provider.base_url),
                     model: c.provider.model.clone(),
                     context_tokens: c.provider.context_tokens,
+                    limit_usd: c.limit_usd,
+                    then: (c.then.iter())
+                        .map(|p| ModelPlace {
+                            provider: p.provider.name.clone(),
+                            address: without_credentials(&p.provider.base_url),
+                            model: p.provider.model.clone(),
+                            context_tokens: p.provider.context_tokens,
+                            limit_usd: p.limit_usd,
+                        })
+                        .collect(),
                 })
                 .collect(),
             publishes: messages::core().publishes.iter().map(Into::into).collect(),
@@ -140,6 +150,11 @@ impl SettingsStore for HostSettings {
         let (_, cfg) = self.load()?;
         plain_address(address).map_err(refused)?;
         Ok(plugins::models_at(&cfg, &self.wiring(&cfg), address.trim()))
+    }
+
+    fn models_known(&self) -> Result<Vec<ModelsOffered>, SettingsError> {
+        let (_, cfg) = self.load()?;
+        Ok(plugins::models_known(&cfg))
     }
 
     fn can_prepare(&self) -> bool {
@@ -330,26 +345,41 @@ fn change_choices(
         p.done.push(format!("took the model choice '{id}' away"));
     }
     for new in &change.add_choices {
-        let host = plain_address(&new.address)?;
-        ensure!(catalog.iter().any(|k| k.provider == Some(&new.provider)), "there is no provider '{}'", new.provider);
-        choices.push(ProviderChoice {
-            id: new.id.clone(),
-            provider: ProviderSection {
-                name: new.provider.clone(),
-                base_url: new.address.trim().into(),
-                model: new.model.clone(),
-                context_tokens: new.context_tokens,
-            },
-        });
-        p.questions.insert(format!("Send cards that choose '{}', with their files, to {} at {host}.", new.id, new.model));
-        p.done.push(format!("let cards choose '{}': {} at {}", new.id, new.model, new.address.trim()));
+        let first = ModelPlace {
+            provider: new.provider.clone(),
+            address: new.address.clone(),
+            model: new.model.clone(),
+            context_tokens: new.context_tokens,
+            limit_usd: new.limit_usd,
+        };
+        let mut places = vec![];
+        for (n, place) in std::iter::once(&first).chain(&new.then).enumerate() {
+            let host = plain_address(&place.address)?;
+            ensure!(catalog.iter().any(|k| k.provider == Some(&place.provider)), "there is no provider '{}'", place.provider);
+            let when = if n == 0 { "" } else { ", once those before it are used up" };
+            let limit = place.limit_usd.map(|l| format!(" Spend at most ${l} there in a month.")).unwrap_or_default();
+            p.questions.insert(format!("Send cards that choose '{}', with their files, to {} at {host}{when}.{limit}", new.id, place.model));
+            let then = if n == 0 { "let cards choose" } else { "then, for" };
+            p.done.push(format!("{then} '{}': {} at {}", new.id, place.model, place.address.trim()));
+            places.push(ProviderPlace {
+                provider: ProviderSection {
+                    name: place.provider.clone(),
+                    base_url: place.address.trim().into(),
+                    model: place.model.clone(),
+                    context_tokens: place.context_tokens,
+                },
+                limit_usd: place.limit_usd,
+            });
+        }
+        let ProviderPlace { provider, limit_usd } = places.remove(0);
+        choices.push(ProviderChoice { id: new.id.clone(), provider, limit_usd, then: places });
     }
     if choices == old.choices {
         return Ok(());
     }
     p.text = sections::with_choices(&p.text, &choices)?;
     let new = wyrtloom_config::from_str(&p.text)?;
-    let names = |cfg: &Config, name: &str| cfg.provider.name == name || cfg.choices.iter().any(|c| c.provider.name == name);
+    let names = |cfg: &Config, name: &str| cfg.provider.name == name || cfg.choices.iter().any(|c| c.places().any(|(p, _)| p.name == name));
     for known in catalog {
         let Some(name) = known.provider else { continue };
         let is_on = entry_of(old, known).enabled;
@@ -458,7 +488,7 @@ fn locked(cfg: &Config, known: &Known, entry: &PluginEntry, needs: &Result<Vec<C
             Some("This is the page you are looking at.".into())
         } else {
             // A provider is only needed by what names it.
-            let named = |name: &str| cfg.provider.name == name || cfg.choices.iter().any(|c| c.provider.name == name);
+            let named = |name: &str| cfg.provider.name == name || cfg.choices.iter().any(|c| c.places().any(|(p, _)| p.name == name));
             (known.is_required() && known.provider.is_none_or(named)).then(|| "Wyrtloom cannot run without it.".into())
         };
     }
@@ -504,7 +534,7 @@ fn folder(path: &str) -> &str {
 }
 
 /// Viewers see the address, and a config may hold a password in it against the rules.
-fn without_credentials(url: &str) -> String {
+pub fn without_credentials(url: &str) -> String {
     match url::Url::parse(url) {
         Ok(mut parsed) if !parsed.username().is_empty() || parsed.password().is_some() => {
             let _ = parsed.set_username("");
@@ -667,6 +697,17 @@ mod tests {
             "Let wyrtloom-provider-nous connect to 127.0.0.1, or listen there.",
             "Send cards that choose 'near', with their files, to small:1b at 127.0.0.1.",
         ]);
+        // All that are set up are asked, each address once, though one does not answer.
+        let known = t.store.models_known().unwrap();
+        // Whether there is a Claude plan depends on who runs this test.
+        let mine = known.iter().filter(|o| o.provider != "claude-plan");
+        let mut places: Vec<_> = mine.map(|o| (o.provider.as_str(), o.address.as_str())).collect();
+        places.sort();
+        let mut all = [("ollama", address.as_str()), ("ollama", "http://localhost:11434"), ("nous", address.as_str())];
+        all.sort();
+        assert_eq!(places, all, "{known:?}");
+        let mine = known.iter().find(|o| (o.provider.as_str(), &o.address) == ("ollama", &address)).unwrap();
+        assert_eq!(mine.models[0].price.map(|p| (p.input, p.output)), Some((0.0, 0.0)), "it runs on this computer");
         t.store.change(&change(json!({ "drop_choices": ["near"] }))).unwrap();
         // Another provider is turned on for it, and off again without it.
         let nous = "https://inference-api.nousresearch.com/v1";
@@ -681,6 +722,28 @@ mod tests {
         let cfg = wyrtloom_config::from_str(&t.text()).unwrap();
         assert!(!on(&cfg, "wyrtloom-provider-nous") && on(&cfg, "plugin-provider-ollama") && cfg.choices.is_empty());
         assert!(t.text().contains("# [[provider_choice]]"), "comments are kept");
+
+        // Several providers of one model, each agreed to, and changed in one go.
+        let plan = "https://api.anthropic.com";
+        let opus = |limit: Value, model: &str| {
+            let next = json!({ "provider": "nous", "address": nous, "model": model, "context_tokens": 100_000, "limit_usd": limit });
+            json!({ "id": "opus", "provider": "claude-plan", "address": plan, "model": "claude-opus-5-5", "context_tokens": 200_000, "then": [next] })
+        };
+        let asked = t.agree(json!({ "add_choices": [opus(json!(20), "anthropic/claude-opus-5.5")] }));
+        assert_eq!(asked, [
+            "Let wyrtloom-provider-claude-plan connect to api.anthropic.com, or listen there.",
+            "Let wyrtloom-provider-nous connect to inference-api.nousresearch.com, or listen there.",
+            "Send cards that choose 'opus', with their files, to anthropic/claude-opus-5.5 at inference-api.nousresearch.com, once those before it are used up. Spend at most $20 there in a month.",
+            "Send cards that choose 'opus', with their files, to claude-opus-5-5 at api.anthropic.com.",
+        ]);
+        let shown = t.store.overview().unwrap().choices;
+        assert_eq!((shown[0].then[0].provider.as_str(), shown[0].then[0].limit_usd), ("nous", Some(20)));
+        t.agree(json!({ "drop_choices": ["opus"], "add_choices": [opus(json!(30), "anthropic/claude-opus-5.5")] }));
+        assert_eq!(t.store.overview().unwrap().choices[0].then[0].limit_usd, Some(30));
+        t.store.change(&change(json!({ "drop_choices": ["opus"] }))).unwrap();
+        t.refused(json!({ "add_choices": [opus(Value::Null, "anthropic/claude-opus-5.5")] }), "needs a limit_usd");
+        t.refused(json!({ "add_choices": [opus(json!(0), "anthropic/claude-opus-5.5")] }), "limit_usd of 0");
+        t.refused(json!({ "add_choices": [opus(json!(20), "anthropic/claude-sonnet-5.5")] }), "another model");
 
         t.refused(add("a b", "ollama", &address), "needs an id");
         t.refused(add("x", "other", &address), "no provider");

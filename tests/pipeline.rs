@@ -12,14 +12,15 @@ use wyrtloom_core::escalation::{Escalation, EscalationError, HumanEscalation, Hu
 use wyrtloom_core::kanban::{
     BlockReason, KanbanBoard, KanbanError, Checkpoint, Limits, NewTask, Question, Task, TaskState, MAX_ANSWER_BYTES,
 };
-use wyrtloom_core::logger::CallLogger;
+use wyrtloom_core::logger::{CallLogger, CallOutcome};
 use wyrtloom_core::pipeline::{Delegation, EscalationMode, Pipeline, PipelineOutcome, MAX_ATTEMPTS};
 use wyrtloom_core::profile::TaskProfile;
 use wyrtloom_core::provider::{
     ContentBlock, GenerationRequest, GenerationResponse, LlmProvider, Message, MessageRole,
     ModelDescriptor, ProviderError, Usage,
 };
-use wyrtloom_core::types::{ActorId, TaskId, Timestamp};
+use wyrtloom_core::order::Place;
+use wyrtloom_core::types::{ActorId, Money, TaskId, Timestamp};
 use wyrtloom_core::worker::Worker;
 
 const DONE: &str = r#"{"status":"done","result":"4"}"#;
@@ -46,6 +47,9 @@ impl LlmProvider for ScriptedProvider {
         self.seen.lock().unwrap().push(req.messages);
         let mut replies = self.replies.lock().unwrap();
         let text = if replies.len() > 1 { replies.pop_front().unwrap() } else { replies[0] };
+        if text == "EMPTY" {
+            return Err(ProviderError::UsedUp);
+        }
         if text == "ERR" {
             return Err(ProviderError::Transport("provider down".into()));
         }
@@ -133,6 +137,7 @@ fn rig(
             checks: None,
             hub: None,
             others: vec![],
+            order: std::sync::Arc::new([]),
         },
     }
 }
@@ -590,4 +595,80 @@ fn what_the_model_replied_is_kept_however_unusable() {
         assert!(reason.contains(why), "{reason}");
         assert_eq!(task.question.unwrap().reason, reason);
     }
+}
+
+// ── Several providers of one model ────────────────────────────────────────────
+
+/// Costs a dollar for each call, if it is known.
+struct Dollar(Arc<ScriptedProvider>, bool);
+
+impl LlmProvider for Dollar {
+    fn generate(&self, req: GenerationRequest) -> Result<GenerationResponse, ProviderError> {
+        let mut reply = self.0.generate(req)?;
+        reply.usage.cost = self.1.then(|| Money::usd(1.0));
+        Ok(reply)
+    }
+    fn models(&self) -> Vec<ModelDescriptor> {
+        vec![]
+    }
+}
+
+fn place(name: &str, provider: &Arc<ScriptedProvider>, limit: Option<u32>) -> Place {
+    Place::new(name.into(), format!("{name}/m"), Arc::new(Dollar(provider.clone(), true)), limit)
+}
+
+fn asked(p: &Arc<ScriptedProvider>) -> usize {
+    p.seen.lock().unwrap().len()
+}
+
+#[test]
+fn a_card_goes_on_at_the_next_provider_when_the_credit_is_used_up() {
+    let (a, b) = (ScriptedProvider::new(&[BLOCKED, "EMPTY"]), ScriptedProvider::new(&[DONE]));
+    let mut r = rig(sqlite(), &[DONE], Arc::new(ScriptedEscalation::chose("retry")));
+    r.pipeline.order = Arc::new([place("a", &a, None), place("b", &b, Some(5))]);
+    let PipelineOutcome::Done { task_id, .. } = r.pipeline.run("t", "p") else { panic!() };
+    // The log says who did what, and the conversation went along.
+    let calls: Vec<_> = r.logger.calls_for(task_id).unwrap().into_iter().map(|c| (c.provider, c.model, matches!(c.outcome, CallOutcome::Completed))).collect();
+    assert_eq!(calls, [("a".into(), "a/m".into(), true), ("a".into(), "a/m".into(), false), ("b".into(), "b/m".to_string(), true)]);
+    assert_eq!(a.seen.lock().unwrap()[1].len(), b.seen.lock().unwrap()[0].len());
+    assert_eq!(asked(&r.provider), 0);
+    // The empty one is left alone for a while, and the next card's log says so.
+    let PipelineOutcome::Done { task_id, .. } = r.pipeline.run("t2", "p") else { panic!() };
+    assert_eq!((asked(&a), asked(&b)), (2, 2));
+    let first = &r.logger.calls_for(task_id).unwrap()[0];
+    assert!(first.provider == "a" && matches!(&first.outcome, CallOutcome::Failed(w) if w.contains("used up")), "{first:?}");
+}
+
+#[test]
+fn only_missing_credit_makes_a_card_go_on_elsewhere() {
+    let (a, b) = (ScriptedProvider::new(&["ERR"]), ScriptedProvider::new(&[DONE]));
+    let mut r = rig(sqlite(), &[DONE], Arc::new(ScriptedEscalation::chose("nothing")));
+    r.pipeline.order = Arc::new([place("a", &a, None), place("b", &b, None)]);
+    let PipelineOutcome::Blocked { reason, .. } = r.pipeline.run("t", "p") else { panic!() };
+    assert!(reason.contains("provider down"), "{reason}");
+    assert_eq!(asked(&b), 0);
+}
+
+#[test]
+fn no_provider_is_used_past_its_limit() {
+    let (a, b) = (ScriptedProvider::new(&[DONE]), ScriptedProvider::new(&[DONE]));
+    let mut r = rig(sqlite(), &[DONE], Arc::new(ScriptedEscalation::chose("nothing")));
+    r.pipeline.order = Arc::new([place("a", &a, Some(2)), place("b", &b, Some(1))]);
+    for _ in 0..3 {
+        assert!(matches!(r.pipeline.run("t", "p"), PipelineOutcome::Done { .. }));
+    }
+    let PipelineOutcome::Blocked { reason, .. } = r.pipeline.run("t", "p") else { panic!() };
+    assert_eq!((asked(&a), asked(&b)), (2, 1));
+    assert!(reason.contains("a: your limit of $2 for this month is reached; b: your limit of $1"), "{reason}");
+}
+
+#[test]
+fn a_limit_stops_calls_whose_cost_is_not_known() {
+    let a = ScriptedProvider::new(&[DONE]);
+    let mut r = rig(sqlite(), &[DONE], Arc::new(ScriptedEscalation::chose("nothing")));
+    r.pipeline.order = Arc::new([Place::new("a".into(), "m".into(), Arc::new(Dollar(a.clone(), false)), Some(9))]);
+    assert!(matches!(r.pipeline.run("t", "p"), PipelineOutcome::Done { .. }));
+    let PipelineOutcome::Blocked { reason, .. } = r.pipeline.run("t", "p") else { panic!() };
+    assert!(reason.contains("cannot be kept"), "{reason}");
+    assert_eq!(asked(&a), 1);
 }

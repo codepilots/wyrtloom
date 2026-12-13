@@ -253,6 +253,25 @@ pub struct ModelChoice {
     pub address: String,
     pub model: String,
     pub context_tokens: u32,
+    /// Most whole US dollars to spend there in a calendar month.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_usd: Option<u32>,
+    /// Where cards go on, in this order, when there is no credit left or the limit is
+    /// reached: the same model at other providers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub then: Vec<ModelPlace>,
+}
+
+/// One more provider for a [`ModelChoice`], with the same fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPlace {
+    pub provider: String,
+    pub address: String,
+    pub model: String,
+    pub context_tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_usd: Option<u32>,
 }
 
 /// What one provider has at an address.
@@ -261,6 +280,7 @@ pub struct ModelsOffered {
     /// Its name in a [`ModelChoice`].
     pub provider: String,
     pub title: String,
+    pub address: String,
     pub models: Vec<ModelDescriptor>,
     /// Why there are none.
     pub why: Option<String>,
@@ -309,6 +329,11 @@ pub trait SettingsStore: Send + Sync {
 
     /// What each provider has at an address. It is asked there and then.
     fn models_at(&self, _address: &str) -> Result<Vec<ModelsOffered>, SettingsError> {
+        Err(SettingsError::Refused("this host cannot look for models".into()))
+    }
+
+    /// What every provider has that is set up, each at its own address.
+    fn models_known(&self) -> Result<Vec<ModelsOffered>, SettingsError> {
         Err(SettingsError::Refused("this host cannot look for models".into()))
     }
 

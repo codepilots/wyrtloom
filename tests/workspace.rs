@@ -121,6 +121,7 @@ impl Rig {
                 checks: self.checks.clone(),
                 hub: self.hub.clone(),
                 others: self.others.clone(),
+                order: std::sync::Arc::new([]),
             },
             poll: Duration::from_millis(5),
         }
@@ -1324,7 +1325,7 @@ fn announcements_arrive_and_can_lead_to_a_card_that_waits() {
 fn a_card_runs_with_the_provider_it_was_given() {
     let other = Arc::new(Scripted { reply: Box::new(|_| writes("a", "by other")), seen: Mutex::default() });
     let r = rig(|_| writes("a", "by usual"));
-    let model = Model { id: "other".into(), provider: other.clone(), profile: TaskProfile { model: "m2".into(), ..TaskProfile::default_v01() }, steps: None };
+    let model = Model { id: "other".into(), provider: other.clone(), profile: TaskProfile { model: "m2".into(), ..TaskProfile::default_v01() }, steps: None, order: Arc::new([]) };
     let r = Rig { others: vec![model], ..r };
     let (id, gone) = (r.card("one", &["a"], &[]), r.card("two", &["b"], &[]));
     r.board.choose_provider(id, "human:a".into(), Some("other".into())).unwrap();

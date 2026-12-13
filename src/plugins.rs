@@ -27,6 +27,7 @@ use wyrtloom_core::listener::Listener;
 use wyrtloom_core::logger::CallLogger;
 use wyrtloom_core::messages::{listening, Answered, Listening, Messages, Stand, Topics};
 use wyrtloom_core::plugin::{Capability, PluginClass, PluginManifest};
+use wyrtloom_core::order::Place;
 use wyrtloom_core::provider::LlmProvider;
 use wyrtloom_core::router::{Keeper, Router};
 use wyrtloom_core::sandbox::SandboxRuntime;
@@ -36,6 +37,8 @@ use wyrtloom_core::storage::validate_db_path;
 use wyrtloom_core::types::SemVer;
 use wyrtloom_core::workspace::{mark_invisible, Workspace};
 use wyrtloom_dashboard_api::server::{Dashboard, Settings as DashboardSettings};
+use wyrtloom_provider_claude::ClaudeProvider;
+use wyrtloom_provider_claude_plan::{ClaudePlanProvider, CLAUDE_BASE_URL as CLAUDE_PLAN_URL};
 use wyrtloom_provider_hermes::HermesProvider;
 use wyrtloom_provider_nous::NousProvider;
 use wyrtloom_workspace_files::FilesWorkspace;
@@ -115,6 +118,8 @@ pub struct Provider {
     pub info: ProviderInfo,
     pub section: ProviderSection,
     pub provider: Arc<dyn LlmProvider>,
+    /// All providers of a choice, this one first. Empty if there are no others and no limit.
+    pub order: Arc<[Place]>,
 }
 
 /// How to construct a plugin, which also fixes the contract it provides.
@@ -215,6 +220,31 @@ static CATALOG: &[Builtin] = &[
         messages: Messages::default,
         construct: Construct::Provider("nous", |p| {
             Ok(Arc::new(NousProvider::from_env_at(&p.base_url).map_err(|e| anyhow!(e))?))
+        }),
+    },
+    Builtin {
+        name: "wyrtloom-provider-claude",
+        version: (0, 1, 0),
+        class: PluginClass::Unsafe,
+        settings: wyrtloom_provider_claude::settings,
+        needs: |w, _| provider_needs(w, "claude"),
+        // The key comes from ANTHROPIC_API_KEY and only goes to Anthropic or loopback.
+        messages: Messages::default,
+        construct: Construct::Provider("claude", |p| {
+            Ok(Arc::new(ClaudeProvider::from_env_at(&p.base_url).map_err(|e| anyhow!(e))?))
+        }),
+    },
+    Builtin {
+        name: "wyrtloom-provider-claude-plan",
+        version: (0, 1, 0),
+        class: PluginClass::Unsafe,
+        settings: wyrtloom_provider_claude_plan::settings,
+        // It starts the `claude` program, but without tools: the model can run nothing, so
+        // this is not a shell.
+        needs: |w, _| provider_needs(w, "claude-plan"),
+        messages: Messages::default,
+        construct: Construct::Provider("claude-plan", |p| {
+            Ok(Arc::new(ClaudePlanProvider::open(&p.base_url).map_err(|e| anyhow!(e))?))
         }),
     },
     Builtin {
@@ -474,7 +504,8 @@ fn writes_beside(path: &str) -> Result<Capability> {
 /// A provider reaches the host in each section that names it, `[provider]` first. One
 /// that no section names must not be enabled: its name goes into the call logs.
 fn provider_needs(wiring: &Wiring, name: &str) -> Result<Vec<Capability>> {
-    let sections = std::iter::once(&wiring.provider).chain(wiring.choices.iter().map(|c| &c.provider));
+    let places = wiring.choices.iter().flat_map(ProviderChoice::places).map(|(p, _)| p);
+    let sections = std::iter::once(&wiring.provider).chain(places);
     let mut needs = vec![];
     for section in sections.filter(|p| p.name == name) {
         let host = url::Url::parse(&section.base_url)
@@ -531,6 +562,7 @@ fn verify<'a>(cfg: &'a Config, wiring: &Wiring) -> Result<(BootstrappedSystem, S
     if let Some((listener, _)) = selected.iter().find(|(b, _)| matches!(b.construct, Construct::Listener(_))) {
         ensure!(provides("wyrtloom.bus"), "plugin '{}' needs an enabled [[plugin]] that provides wyrtloom.bus", listener.name);
     }
+    check_orders(&selected, wiring)?;
     topics(cfg)?;
     // Locks and branches cannot hold an agent that has a terminal of its own.
     let runs_commands = selected.iter().any(|(b, _)| b.runs_commands(wiring));
@@ -561,8 +593,30 @@ impl Builtin {
 
 /// Where the config says which provider runs cards, each with a name for errors.
 fn sections(wiring: &Wiring) -> impl Iterator<Item = (String, &ProviderSection)> {
-    let choices = wiring.choices.iter().map(|c| (format!("[[provider_choice]] '{}'", c.id), &c.provider));
+    let choices = wiring.choices.iter().flat_map(|c| c.places().map(|(p, _)| (format!("[[provider_choice]] '{}'", c.id), p)));
     std::iter::once(("[provider]".to_string(), &wiring.provider)).chain(choices)
+}
+
+/// Providers whose use costs nothing, or counts towards a subscription.
+const NOT_BILLED: [&str; 2] = ["ollama", "claude-plan"];
+
+/// Cards go on to the next provider by themselves, which must never cost more than a person
+/// agreed to, nor let a card do more.
+fn check_orders(selected: &Selected, wiring: &Wiring) -> Result<()> {
+    for choice in wiring.choices.iter().filter(|c| !c.then.is_empty()) {
+        for (place, limit) in choice.places() {
+            let (id, name) = (&choice.id, &place.name);
+            ensure!(
+                !provider_named(selected, name).is_some_and(|b| b.runs_commands(wiring)),
+                "[[provider_choice]] '{id}' has several providers, so '{name}', which can run commands, cannot be one of them"
+            );
+            ensure!(
+                limit.is_some() || NOT_BILLED.contains(&name.as_str()),
+                "[[provider_choice]] '{id}' has several providers, so '{name}' needs a limit_usd, the most to spend there in a month"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn provider_named(selected: &Selected, name: &str) -> Option<&'static Builtin> {
@@ -572,13 +626,49 @@ fn provider_named(selected: &Selected, name: &str) -> Option<&'static Builtin> {
 /// What each provider has at `address`, those with models first. One that can run commands
 /// is only asked if it is enabled: turning it on is for the config file.
 pub fn models_at(cfg: &Config, wiring: &Wiring, address: &str) -> Vec<ModelsOffered> {
-    let ask = |builtin: &'static Builtin| {
-        let Construct::Provider(name, open) = &builtin.construct else { return None };
+    let asked = CATALOG.iter().filter_map(|builtin| {
+        let Construct::Provider(name, _) = &builtin.construct else { return None };
         let provider = ProviderSection { name: name.to_string(), base_url: address.into(), ..Default::default() };
         let mut wiring = wiring.clone();
-        wiring.choices.push(ProviderChoice { id: "new".into(), provider: provider.clone() });
-        let enabled = cfg.plugins.iter().any(|p| p.enabled && p.manifest.name == builtin.name);
-        let found = if builtin.runs_commands(&wiring) && !enabled {
+        wiring.choices.push(ProviderChoice { id: "new".into(), provider: provider.clone(), limit_usd: None, then: vec![] });
+        let refused = builtin.runs_commands(&wiring) && !is_on(cfg, builtin);
+        Some((builtin, provider, refused))
+    });
+    ask_for_models(asked.collect())
+}
+
+/// What every provider has that `cfg` uses, each at its own address, and a Claude plan if
+/// someone is signed in to one here.
+pub fn models_known(cfg: &Config) -> Vec<ModelsOffered> {
+    let mut asked: Vec<(&'static Builtin, ProviderSection, bool)> = vec![];
+    for section in std::iter::once(&cfg.provider).chain(cfg.choices.iter().flat_map(ProviderChoice::places).map(|(p, _)| p)) {
+        let named = |b: &&Builtin| matches!(&b.construct, Construct::Provider(name, _) if *name == section.name);
+        let Some(builtin) = CATALOG.iter().find(named).filter(|b| is_on(cfg, b)) else { continue };
+        if !asked.iter().any(|(_, s, _)| s.name == section.name && s.base_url == section.base_url) {
+            asked.push((builtin, section.clone(), false));
+        }
+    }
+    // Few people would think of its address. This only asks a program on this computer, and
+    // does not trouble those who have no plan.
+    let plan = ProviderSection { name: "claude-plan".into(), base_url: CLAUDE_PLAN_URL.into(), ..Default::default() };
+    let extra = !asked.iter().any(|(_, s, _)| s.name == plan.name);
+    if let Some(builtin) = CATALOG.iter().find(|b| extra && matches!(b.construct, Construct::Provider("claude-plan", _))) {
+        asked.push((builtin, plan, false));
+    }
+    let mut offers = ask_for_models(asked);
+    offers.retain(|o| !extra || o.provider != "claude-plan" || !o.models.is_empty());
+    offers
+}
+
+fn is_on(cfg: &Config, builtin: &Builtin) -> bool {
+    cfg.plugins.iter().any(|p| p.enabled && p.manifest.name == builtin.name)
+}
+
+/// Ask all at once. The last of each three says that it must not be asked.
+fn ask_for_models(asked: Vec<(&'static Builtin, ProviderSection, bool)>) -> Vec<ModelsOffered> {
+    let ask = |(builtin, provider, refused): (&'static Builtin, ProviderSection, bool)| {
+        let Construct::Provider(_, open) = &builtin.construct else { return None };
+        let found = if refused {
             Err("it can run commands, so it must first be turned on in the config file".into())
         } else {
             open(&provider).map_err(|e| format!("{e:#}")).and_then(|p| p.offer().map_err(|e| e.to_string()))
@@ -593,10 +683,11 @@ pub fn models_at(cfg: &Config, wiring: &Wiring, address: &str) -> Vec<ModelsOffe
         for m in &mut models {
             m.description = m.description.take().map(|d| mark_invisible(&d).chars().take(200).collect());
         }
-        Some(ModelsOffered { provider: name.to_string(), title: (builtin.settings)().title.into(), models, why })
+        let address = crate::settings::without_credentials(&provider.base_url);
+        Some(ModelsOffered { provider: provider.name, title: (builtin.settings)().title.into(), address, models, why })
     };
     let mut offers: Vec<_> = std::thread::scope(|scope| {
-        let asked: Vec<_> = CATALOG.iter().map(|b| scope.spawn(move || ask(b))).collect();
+        let asked: Vec<_> = asked.into_iter().map(|a| scope.spawn(move || ask(a))).collect();
         asked.into_iter().filter_map(|a| a.join().ok().flatten()).collect()
     });
     offers.sort_by_key(|o| o.models.is_empty());
@@ -605,24 +696,55 @@ pub fn models_at(cfg: &Config, wiring: &Wiring, address: &str) -> Vec<ModelsOffe
 
 /// The usual provider, and then each that a card may choose.
 fn open_providers(selected: &Selected, wiring: &Wiring) -> Result<Vec<Provider>> {
-    let ids = std::iter::once(None).chain(wiring.choices.iter().map(|c| Some(c.id.clone())));
-    let open = |(id, (what, section)): (_, (String, &ProviderSection))| {
+    let open_one = |what: &str, section: &ProviderSection| {
         let builtin = provider_named(selected, &section.name);
         let Some((builtin, Construct::Provider(_, open))) = builtin.map(|b| (b, &b.construct)) else {
             bail!("no enabled [[plugin]] provides wyrtloom.provider for {what}");
         };
+        let provider = open(section).with_context(|| format!("plugin '{}' failed to start for {what}", builtin.name))?;
+        Ok((builtin, provider))
+    };
+    let (builtin, provider) = open_one("[provider]", &wiring.provider)?;
+    let usual = Provider {
+        info: ProviderInfo {
+            id: None,
+            name: wiring.provider.name.clone(),
+            model: wiring.provider.model.clone(),
+            runs_commands: builtin.runs_commands(wiring),
+        },
+        section: wiring.provider.clone(),
+        provider,
+        order: Arc::new([]),
+    };
+    let choices = wiring.choices.iter().map(|choice| {
+        let what = format!("[[provider_choice]] '{}'", choice.id);
+        let (builtin, provider) = open_one(&what, &choice.provider)?;
+        let mut order = vec![];
+        if choice.limit_usd.is_some() || !choice.then.is_empty() {
+            order.push(Place::new(choice.provider.name.clone(), choice.provider.model.clone(), provider.clone(), choice.limit_usd));
+        }
+        for next in &choice.then {
+            let (_, provider) = open_one(&what, &next.provider)?;
+            order.push(Place::new(next.provider.name.clone(), next.provider.model.clone(), provider, next.limit_usd));
+        }
+        let section = ProviderSection {
+            // A conversation must fit wherever it goes on.
+            context_tokens: choice.places().map(|(p, _)| p.context_tokens).min().unwrap_or(choice.provider.context_tokens),
+            ..choice.provider.clone()
+        };
         Ok(Provider {
             info: ProviderInfo {
-                id,
+                id: Some(choice.id.clone()),
                 name: section.name.clone(),
                 model: section.model.clone(),
                 runs_commands: builtin.runs_commands(wiring),
             },
-            section: section.clone(),
-            provider: open(section).with_context(|| format!("plugin '{}' failed to start for {what}", builtin.name))?,
+            section,
+            provider,
+            order: order.into(),
         })
-    };
-    ids.zip(sections(wiring)).map(open).collect()
+    });
+    std::iter::once(Ok(usual)).chain(choices).collect()
 }
 
 /// Verify the plugins `cfg` enables and, only once all of them pass, construct
@@ -1414,6 +1536,27 @@ mod tests {
     }
 
     const CHOICE: &str = "[[provider_choice]]\nid = \"small\"\nname = \"ollama\"\nbase_url = \"http://127.0.0.1:1\"\nmodel = \"m2\"\n";
+
+    #[test]
+    fn an_order_never_has_a_provider_that_runs_commands() {
+        let text = switched_to_hermes();
+        let then = |name: &str, url: &str| format!("[[provider_choice.then]]\nname = \"{name}\"\nbase_url = \"{url}\"\nmodel = \"m2\"\nlimit_usd = 5\n");
+        let first = CHOICE.replace("ollama", "hermes").replace("127.0.0.1", "localhost");
+        let cfg = config(&format!("{text}\n{first}\n{}", then("hermes", "http://localhost:8642/v1")));
+        assert_refused(&cfg, &in_memory(&cfg), "cannot be one of them");
+    }
+
+    #[test]
+    fn a_choice_with_a_limit_or_several_providers_has_an_order() {
+        let more = "context_tokens = 8000\n[[provider_choice.then]]\nname = \"ollama\"\nbase_url = \"http://localhost:2\"\nmodel = \"x/M2\"\ncontext_tokens = 4000\nlimit_usd = 5\n";
+        let cfg = config(&format!("{SHIPPED}\n{}{more}", CHOICE.replace("127.0.0.1", "localhost")));
+        let (_, plugins) = boot(&cfg, &in_memory(&cfg)).unwrap();
+        assert!(plugins.providers[0].order.is_empty());
+        let choice = &plugins.providers[1];
+        let order: Vec<_> = choice.order.iter().map(|p| (p.model.as_str(), p.limit_usd)).collect();
+        assert_eq!(order, [("m2", None), ("x/M2", Some(5))]);
+        assert_eq!(choice.section.context_tokens, 4000, "a conversation must fit at each");
+    }
 
     #[test]
     fn a_card_may_choose_what_the_config_offers() {

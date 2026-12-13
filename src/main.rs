@@ -129,6 +129,7 @@ fn serve(
             id: p.info.id.clone().unwrap_or_default(),
             provider: p.provider.clone(),
             profile: profile_for(p, delegation.is_some()),
+            order: p.order.clone(),
             // An agent with a terminal has tools and steps of its own.
             steps: (!p.info.runs_commands).then_some(StepLimits {
                 max_steps: cfg.agent.max_steps,
@@ -141,6 +142,10 @@ fn serve(
     let Some((usual, others)) = models.split_first() else { anyhow::bail!("there is no provider") };
     for p in &plugins.providers[1..] {
         println!("[boot] cards may choose {}: {} {}", p.info.id.as_deref().unwrap_or_default(), p.info.name, p.info.model);
+        for place in p.order.iter() {
+            let limit = place.limit_usd.map(|l| format!(", at most ${l} a month")).unwrap_or_default();
+            println!("[boot]   in order: {} {}{limit}", place.name, place.model);
+        }
     }
     match delegation {
         None => println!("[boot] agents may not split their cards"),
@@ -209,6 +214,7 @@ fn serve(
             kanban: plugins.kanban.clone(),
             provider: usual.provider.clone(),
             others: others.to_vec(),
+            order: usual.order.clone(),
             hub: hub.clone(),
             logger: plugins.logger.clone(),
             escalation: if wiring.interactive {
@@ -319,6 +325,7 @@ fn demo(plugins: Plugins) -> anyhow::Result<()> {
         checks: None,
         hub: None,
         others: vec![],
+        order: Arc::new([]),
     };
 
     let prompt = r#"What is 2 + 2? Answer with {"status":"done","result":"4"}"#;

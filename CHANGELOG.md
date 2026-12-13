@@ -2,6 +2,16 @@
 
 ---
 
+## Pick a model first, with prices, and Claude (2026-12-13)
+
+- **Search a model across all providers,** with prices per million tokens. Design: `docs/choosing-models.md`.
+- **A choice can have several providers in order.** Cards go on to the next when the credit is used up or your monthly limit is reached, and for no other reason. New in `wyrtloom.toml`: `limit_usd` and `[[provider_choice.then]]`.
+- **Two new plugins for Claude:** `wyrtloom-provider-claude-plan` uses your own plan through Claude Code, and `wyrtloom-provider-claude` an API key.
+- `ProviderError::UsedUp`, `Price`, `ModelDescriptor.price` and `in_plan`, and `CallLogger::spent`.
+- **Building now needs `../wyrtloom-provider-claude` and `../wyrtloom-provider-claude-plan`** beside this repo.
+
+---
+
 ## A workspace for each project, all checkers that fit, and models to pick from (2026-12-13)
 
 - **Each project has its own workspace plugin.** You enter a folder, the plugins say what they can do with it, and you choose. A router passes calls on. New in `wyrtloom.toml`:

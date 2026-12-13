@@ -68,6 +68,25 @@ impl GenerationResponse {
     }
 }
 
+/// What a model costs, in US dollars for a million tokens. [`Money`] is too coarse for the
+/// price of one.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Price {
+    pub input: f64,
+    pub output: f64,
+    /// Requests with more tokens than this cost more than these prices say.
+    #[serde(default)]
+    pub more_above: Option<u64>,
+}
+
+impl Price {
+    /// `None` for what cannot be a price.
+    pub fn per_million(input: f64, output: f64) -> Option<Self> {
+        let sound = |p: f64| p.is_finite() && p >= 0.0;
+        (sound(input) && sound(output)).then_some(Self { input, output, more_above: None })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelDescriptor {
     pub id: ModelId,
@@ -77,6 +96,12 @@ pub struct ModelDescriptor {
     /// How many tokens to run it with, taken in and given out together, if known.
     #[serde(default)]
     pub context_tokens: Option<u32>,
+    /// If known.
+    #[serde(default)]
+    pub price: Option<Price>,
+    /// A subscription pays for it, up to the limits of that subscription.
+    #[serde(default)]
+    pub in_plan: bool,
 }
 
 #[derive(Error, Debug)]
@@ -85,6 +110,10 @@ pub enum ProviderError {
     RateLimited,
     #[error("unauthorized — check credentials")]
     Unauthorized,
+    /// There is no money left with this provider, which waiting a little does not change.
+    /// Not for a limit that a person set there: that is meant to stop the work.
+    #[error("the credit with this provider is used up")]
+    UsedUp,
     #[error("output budget exceeded")]
     BudgetExceeded,
     #[error("transport error: {0}")]
@@ -126,6 +155,14 @@ mod tests {
         assert!(u.cost.is_none());
         assert_eq!(u.input_tokens, 10);
         assert_eq!(u.output_tokens, 5);
+    }
+
+    #[test]
+    fn a_price_is_a_number_from_nothing_up() {
+        assert!(Price::per_million(0.0, 0.0).is_some());
+        for bad in [-1.0, f64::NAN, f64::INFINITY] {
+            assert!(Price::per_million(bad, 1.0).is_none() && Price::per_million(1.0, bad).is_none());
+        }
     }
 
     #[test]

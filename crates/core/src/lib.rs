@@ -13,6 +13,7 @@ pub mod kanban;
 pub mod listener;
 pub mod logger;
 pub mod messages;
+pub mod order;
 pub mod persistence;
 pub mod pipeline;
 pub mod plugin;

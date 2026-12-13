@@ -6,7 +6,7 @@
 ///         silently mapping to Completed.
 use rusqlite::{params, Connection};
 use std::sync::{Mutex, MutexGuard};
-use wyrtloom_core::logger::{CallLog, CallLogger, CallOutcome, LogError, ToolUse};
+use wyrtloom_core::logger::{Spent, CallLog, CallLogger, CallOutcome, LogError, ToolUse};
 use wyrtloom_core::storage::validate_db_path;
 use wyrtloom_core::types::{TaskId, Timestamp};
 
@@ -172,6 +172,17 @@ impl CallLogger for SqliteCallLogger {
         self.select(Some(task))
     }
 
+    fn spent(&self, provider: &str, model: &str, since: &Timestamp) -> Result<Spent, LogError> {
+        // Times are kept in UTC, so the same text order holds up to the second.
+        let since = since.0.format("%Y-%m-%dT%H:%M:%S").to_string();
+        let sum = "SELECT COALESCE(SUM(CASE WHEN cost_currency = 'USD' THEN cost_microdollars END), 0),
+                          COALESCE(MAX(COALESCE(cost_currency, '') <> 'USD' AND input_tokens + output_tokens > 0), 0)
+                   FROM call_logs WHERE provider = ?1 AND model = ?2 AND at >= ?3";
+        self.lock()?
+            .query_row(sum, params![provider, model, since], |row| Ok(Spent { microdollars: row.get(0)?, and_more: row.get(1)? }))
+            .map_err(|_| LogError::Storage("query failed".into()))
+    }
+
     fn record_tools(&self, task: TaskId, tools: &[ToolUse]) -> Result<(), LogError> {
         let json = to_json(tools)?;
         self.lock()?
@@ -240,6 +251,28 @@ mod tests {
 
     fn logger() -> SqliteCallLogger {
         SqliteCallLogger::in_memory().unwrap()
+    }
+
+    #[test]
+    fn what_was_spent_is_summed_for_one_model_at_one_provider() {
+        use wyrtloom_core::types::Money;
+        let l = logger();
+        let at = |t: &str| Timestamp(t.parse().unwrap());
+        let log = |provider: &str, model: &str, time: &str, cost: Option<f64>, tokens: u64| {
+            let usage = Usage { input_tokens: tokens, output_tokens: 0, cost: cost.map(Money::usd) };
+            let call = CallLog { provider: provider.into(), model: model.into(), at: at(time), usage, ..sample(CallOutcome::Completed) };
+            l.record(call).unwrap();
+        };
+        log("nous", "m", "2026-11-30T23:59:59.999Z", Some(8.0), 1);
+        log("nous", "m", "2026-12-01T00:00:00Z", Some(1.5), 1);
+        log("nous", "m", "2026-12-13T10:00:00.5Z", Some(0.25), 1);
+        log("nous", "m", "2026-12-13T10:00:00Z", None, 0);
+        log("nous", "other", "2026-12-13T10:00:00Z", None, 1);
+        log("claude", "m", "2026-12-13T10:00:00Z", Some(4.0), 1);
+        let spent = |model: &str| l.spent("nous", model, &at("2026-12-01T00:00:00Z")).unwrap();
+        assert_eq!(spent("m"), Spent { microdollars: 1_750_000, and_more: false });
+        assert_eq!(spent("other"), Spent { microdollars: 0, and_more: true });
+        assert_eq!(spent("none"), Spent::default());
     }
 
     fn sample(outcome: CallOutcome) -> CallLog {

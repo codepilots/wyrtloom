@@ -3916,6 +3916,8 @@ dependencies = [
  "wyrtloom-journal",
  "wyrtloom-notify-webhook",
  "wyrtloom-protected-paths",
+ "wyrtloom-provider-claude",
+ "wyrtloom-provider-claude-plan",
  "wyrtloom-provider-hermes",
  "wyrtloom-provider-nous",
  "wyrtloom-recheck-merged",
@@ -4048,6 +4050,25 @@ name = "wyrtloom-protected-paths"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "wyrtloom-core",
+]
+
+[[package]]
+name = "wyrtloom-provider-claude"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "serde_json",
+ "url",
+ "wyrtloom-core",
+]
+
+[[package]]
+name = "wyrtloom-provider-claude-plan"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
  "wyrtloom-core",
 ]
 

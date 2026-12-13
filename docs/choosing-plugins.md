@@ -10,7 +10,7 @@ Each contract is of one kind. Look here first when you add one.
 
 | Kind | Meaning | Contracts |
 |---|---|---|
-| **Pick one** | Several may be on. For each thing, one is chosen, and the choice is saved with that thing | Workspace (for each project), provider (for each card) |
+| **Pick one** | Several may be on. For each thing, one is chosen, and the choice is saved with that thing | Workspace (for each project), provider (for each card; a choice can also be an order of several) |
 | **Use all that fit** | Every plugin that fits does its part, and the answers are put together | Checks (for each language), listeners on the message bus |
 | **Only one exists** | Two would contradict each other, so a second one stops the start | Board, call log, message bus, sandbox |
 

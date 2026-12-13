@@ -91,6 +91,8 @@ These are checked out alongside `wyrtloom` (e.g. `../wyrtloom-config`):
 - **`wyrtloom-provider-nous`** — a hosted Nous Research LLM provider plugin
   (`wyrtloom.provider`), an alternative to the local Ollama provider; reads
   `NOUS_API_KEY`.
+- **`wyrtloom-provider-claude`** — Claude with an API key; reads `ANTHROPIC_API_KEY`.
+- **`wyrtloom-provider-claude-plan`** — Claude within your own plan, through Claude Code.
 - **`wyrtloom-provider-hermes`** — has tasks done by a local Hermes Agent, which can run
   commands (`wyrtloom.provider`); reads `HERMES_API_KEY`.
 - **`wyrtloom-dashboard-api`** — the secure, frontend-agnostic axum HTTP API that
@@ -105,7 +107,7 @@ These are checked out alongside `wyrtloom` (e.g. `../wyrtloom-config`):
 It needs a stable Rust toolchain, for example from `rustup`.
 
 The workspace needs these repos checked out beside it: `wyrtloom-config`, `wyrtloom-provider-nous`,
-`wyrtloom-provider-hermes`, `wyrtloom-workspace-git`, `wyrtloom-workspace-files`, `wyrtloom-check-python`, `wyrtloom-dashboard-api`, `wyrtloom-store-sqlite`, `wyrtloom-users` and `wyrtloom-clientauth-tofu`.
+`wyrtloom-provider-claude`, `wyrtloom-provider-claude-plan`, `wyrtloom-provider-hermes`, `wyrtloom-workspace-git`, `wyrtloom-workspace-files`, `wyrtloom-check-python`, `wyrtloom-dashboard-api`, `wyrtloom-store-sqlite`, `wyrtloom-users` and `wyrtloom-clientauth-tofu`.
 Then build and test from the `wyrtloom` repo root:
 
 ```sh

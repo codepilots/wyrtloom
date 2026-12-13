@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use wyrtloom_core::provider::{
     ContentBlock, GenerationRequest, GenerationResponse, LlmProvider, MessageRole,
-    ModelDescriptor, ProviderError, Usage,
+    ModelDescriptor, Price, ProviderError, Usage,
 };
 
 /// Upper bound on a provider response body (finding 025). 8 MiB is far larger
@@ -68,6 +68,8 @@ fn described(m: &serde_json::Value) -> Option<ModelDescriptor> {
         cost_per_input_token: None,
         cost_per_output_token: None,
         context_tokens: most.map(|n| n.min(USUAL_CONTEXT)),
+        price: None,
+        in_plan: false,
     })
 }
 
@@ -319,7 +321,9 @@ impl LlmProvider for OllamaProvider {
         let bytes = read_capped_body(resp)?;
         let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| no_ollama())?;
         let models = body["models"].as_array().ok_or_else(no_ollama)?;
-        Ok(models.iter().filter_map(described).collect())
+        // Plain http is only allowed to this computer, where nobody charges for it.
+        let price = self.base_url.starts_with("http://").then(|| Price::per_million(0.0, 0.0)).flatten();
+        Ok(models.iter().filter_map(described).map(|m| ModelDescriptor { price, ..m }).collect())
     }
 }
 

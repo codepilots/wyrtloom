@@ -360,6 +360,8 @@ mod tests {
                 cost_per_input_token: None,
                 cost_per_output_token: None,
                 context_tokens: None,
+                price: None,
+                in_plan: false,
             }]
         }
     }

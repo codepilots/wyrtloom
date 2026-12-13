@@ -56,7 +56,7 @@ as they may be there for other reasons.
 
 ## Other models for cards
 
-An Admin enters the address of a provider. Every provider plugin that is compiled in is asked what it finds there, except Hermes unless it is on, and the page lists the models with their
+*Find a model* searches all providers in use, with prices, and a Claude plan if someone is signed in to one on that computer. Several providers of one model can be picked in order, with monthly limits ([choosing-models.md](choosing-models.md)). For a new provider, an Admin enters its address. Every provider plugin that is compiled in is asked what it finds there, except Hermes unless it is on, and the page lists the models with their
 context size. One that is added is saved as `[[provider_choice]]` ([runtime.md](runtime.md#which-provider-runs-a-card)), and the plugin and its host are asked about like any other permission.
 Only what is needed for that address is asked for. With Ollama the context is limited to 8192 tokens at first, as more takes more memory.
 

@@ -61,6 +61,8 @@ plugin-kanban-sqlite        = { path = "crates/plugin-kanban-sqlite" }
 plugin-provider-ollama      = { path = "crates/plugin-provider-ollama" }
 wyrtloom-check-python       = { path = "../wyrtloom-check-python" }
 wyrtloom-dashboard-api      = { path = "../wyrtloom-dashboard-api" }
+wyrtloom-provider-claude    = { path = "../wyrtloom-provider-claude" }
+wyrtloom-provider-claude-plan = { path = "../wyrtloom-provider-claude-plan" }
 wyrtloom-provider-hermes    = { path = "../wyrtloom-provider-hermes" }
 wyrtloom-provider-nous      = { path = "../wyrtloom-provider-nous" }
 wyrtloom-workspace-files = { path = "../wyrtloom-workspace-files" }

@@ -48,6 +48,7 @@ The plugin of each must be enabled, and its host allowed for that plugin and in 
 details while it does not run. Each choice has its own context size. `GET /api/providers` lists them, and `PUT /api/tasks/:id/provider` changes a card's (Operator).
 
 - **A card that names a provider which is gone is blocked,** and not run by another: you may have chosen it for what it costs or who sees your code.
+- **A choice can have several providers of one model,** used in order as each is used up or reaches your limit: see [choosing-models.md](choosing-models.md).
 - Parts of a card use the provider of that card. A plugin's card can name one.
 - The board records who changed it.
 - With Hermes as a choice, whoever may run cards can run commands on this computer, as Hermes has a terminal.

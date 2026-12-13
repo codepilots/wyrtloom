@@ -48,6 +48,14 @@ pub enum LogError {
     Storage(String),
 }
 
+/// What calls have cost, in millionths of a US dollar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Spent {
+    pub microdollars: i64,
+    /// There were calls whose cost is not known, so it is more than that.
+    pub and_more: bool,
+}
+
 /// Every LLM call must produce a log entry — the raw material for the
 /// future ML tuner.  Failed or partial calls are logged, never silently dropped.
 pub trait CallLogger: Send + Sync {
@@ -62,6 +70,23 @@ pub trait CallLogger: Send + Sync {
     /// readable history (e.g. write-only sinks) return an empty vec by default.
     fn all_logs(&self) -> Result<Vec<CallLog>, LogError> {
         Ok(Vec::new())
+    }
+
+    /// What calls to `model` at `provider` have cost since `since`. An implementation
+    /// that keeps no history cannot hold anyone to a spending limit.
+    fn spent(&self, provider: &str, model: &str, since: &Timestamp) -> Result<Spent, LogError> {
+        let mut spent = Spent::default();
+        for call in self.all_logs()? {
+            if call.provider != provider || call.model != model || call.at.0 < since.0 {
+                continue;
+            }
+            match &call.usage.cost {
+                Some(cost) if cost.currency == "USD" => spent.microdollars += cost.amount_microdollars,
+                // One that failed at once has no tokens either.
+                _ => spent.and_more |= call.usage.input_tokens + call.usage.output_tokens > 0,
+            }
+        }
+        Ok(spent)
     }
 
     /// The calls made for one task, oldest first, with `output` and `tools`.

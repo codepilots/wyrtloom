@@ -25,8 +25,9 @@ use crate::hub::{Gate, Hub};
 use crate::inspect;
 use crate::messages::{Saved, Stand};
 use crate::logger::{CallLog, CallLogger, CallOutcome, MAX_OUTPUT_BYTES};
+use crate::order::Place;
 use crate::profile::TaskProfile;
-use crate::provider::{GenerationRequest, LlmProvider, Message, MessageRole};
+use crate::provider::{GenerationRequest, LlmProvider, Message, MessageRole, ProviderError};
 use crate::types::{ActorId, TaskId, Timestamp};
 use crate::steps::{tools_prompt, tools_schema, Checking, Desk, StepLimits, Steps, ToolCall, FILES_PROMPT};
 use crate::workspace::{self, Branch, FileChange, Workspace, WorkspaceError};
@@ -55,6 +56,8 @@ pub struct Pipeline {
     pub hub: Option<Arc<Hub>>,
     /// Other models that a card may choose instead of `provider`.
     pub others: Vec<Model>,
+    /// Where calls go instead of to `provider`, first to last. Empty: only there.
+    pub order: Arc<[Place]>,
 }
 
 /// A way to run a card's agent, which a card names by `id`.
@@ -65,6 +68,8 @@ pub struct Model {
     pub profile: TaskProfile,
     /// As [`Pipeline::steps`].
     pub steps: Option<StepLimits>,
+    /// As [`Pipeline::order`].
+    pub order: Arc<[Place]>,
 }
 
 /// How often plugins may return work to the agent if there are no checks to say so.
@@ -397,6 +402,7 @@ impl Pipeline {
             checks: self.checks.clone(),
             hub: self.hub.clone(),
             others: vec![],
+            order: model.order.clone(),
         }
     }
 
@@ -986,7 +992,9 @@ impl Pipeline {
         }
     }
 
-    /// Call the LLM and log it, and return its reply, or why there is none.
+    /// Call the LLM and log it, and return its reply, or why there is none. With an order
+    /// of providers, the next one is asked if the one before has no credit left or has
+    /// reached its limit, and for no other reason.
     fn generate(
         &self,
         task_id: TaskId,
@@ -994,14 +1002,55 @@ impl Pipeline {
         max_output_tokens: u32,
         schema: &str,
     ) -> Result<String, String> {
-        let req = GenerationRequest {
-            messages: messages.to_vec(),
-            max_output_tokens,
-            model: self.profile.model.clone(),
-        };
+        let req = |model: &str| GenerationRequest { messages: messages.to_vec(), max_output_tokens, model: model.into() };
+        if self.order.is_empty() {
+            let at = (self.profile.provider.as_str(), self.provider.as_ref());
+            return self.generate_at(task_id, at, req(&self.profile.model), schema).map_err(|e| e.to_string());
+        }
+        let mut closed = vec![];
+        for place in self.order.iter() {
+            let why = match place.closed(self.logger.as_ref()) {
+                Some(why) => {
+                    self.note_passed(task_id, place, &why);
+                    why
+                }
+                None => match self.generate_at(task_id, (&place.name, place.provider.as_ref()), req(&place.model), schema) {
+                    Err(e @ ProviderError::UsedUp) => {
+                        place.mark_used_up();
+                        e.to_string()
+                    }
+                    done => return done.map_err(|e| e.to_string()),
+                },
+            };
+            eprintln!("[wyrtloom] not using {} for task {task_id}: {why}", place.name);
+            closed.push(format!("{}: {why}", place.name));
+        }
+        Err(format!("no provider in the order can be used ({})", closed.join("; ")))
+    }
+
+    /// Show in the card's log, once for each reason, that a provider was passed over.
+    fn note_passed(&self, task_id: TaskId, place: &Place, why: &str) {
+        let told = |c: &CallLog| c.provider == place.name && matches!(&c.outcome, CallOutcome::Failed(w) if w == why);
+        if self.logger.calls_for(task_id).is_ok_and(|calls| calls.iter().any(told)) {
+            return;
+        }
+        let none = crate::provider::Usage { input_tokens: 0, output_tokens: 0, cost: None };
+        let log = self.make_call_log(task_id, (&place.name, &place.model), none, CallOutcome::Failed(why.into()), None);
+        self.logger.record(log).ok();
+    }
+
+    fn generate_at(
+        &self,
+        task_id: TaskId,
+        (name, provider): (&str, &dyn LlmProvider),
+        req: GenerationRequest,
+        schema: &str,
+    ) -> Result<String, ProviderError> {
+        let model = req.model.clone();
+        let at = (name, model.as_str());
 
         // ── execute: call the LLM ─────────────────────────────────────────────
-        let resp = match self.provider.generate_json(req, schema) {
+        let resp = match provider.generate_json(req, schema) {
             Ok(resp) => resp,
             Err(e) => {
                 let reason = e.to_string();
@@ -1009,19 +1058,20 @@ impl Pipeline {
                 self.logger
                     .record(self.make_call_log(
                         task_id,
+                        at,
                         crate::provider::Usage { input_tokens: 0, output_tokens: 0, cost: None },
-                        CallOutcome::Failed(reason.clone()),
+                        CallOutcome::Failed(reason),
                         None,
                     ))
                     .ok();
-                return Err(reason);
+                return Err(e);
             }
         };
         let raw = resp.full_text();
         if debug_enabled() {
             eprintln!("[wyrtloom] LLM raw response: {}", raw);
         }
-        let log = self.make_call_log(task_id, resp.usage, CallOutcome::Completed, Some(kept(&raw)));
+        let log = self.make_call_log(task_id, at, resp.usage, CallOutcome::Completed, Some(kept(&raw)));
         if let Err(e) = self.logger.record(log) {
             eprintln!("[wyrtloom] the call could not be logged: {e}");
         }
@@ -1160,6 +1210,7 @@ impl Pipeline {
     fn make_call_log(
         &self,
         task_id: TaskId,
+        (provider, model): (&str, &str),
         usage: crate::provider::Usage,
         outcome: CallOutcome,
         output: Option<String>,
@@ -1167,8 +1218,8 @@ impl Pipeline {
         CallLog {
             task: task_id,
             profile: self.profile.id.clone(),
-            provider: self.profile.provider.clone(),
-            model: self.profile.model.clone(),
+            provider: provider.into(),
+            model: model.into(),
             usage,
             outcome,
             at: Timestamp::now(),
