@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use crate::escalation::{ActionOption, Escalation, HumanEscalation, HumanResponse};
 use crate::kanban::{
-    BlockReason, BlockedBy, Checkpoint, Finished, KanbanBoard, KanbanError, Limits, NewTask, Part, Plan,
+    BlockReason, BlockedBy, Checkpoint, Finished, KanbanBoard, KanbanError, Limits, NewTask, Part, Plan, SkillWish,
     Proposal, Question, TaskState, MAX_ANSWER_BYTES,
 };
 use crate::check::{Checked, Checks};
@@ -69,6 +69,8 @@ pub struct Pipeline {
     pub skill_picker: Option<Arc<dyn SkillPicker>>,
     /// Where the skills are that a card chooses. `None`: there are none.
     pub skills: Option<Arc<dyn SkillStore>>,
+    /// Whether an agent that has no skill for its card may stop once to ask for one.
+    pub may_wish: bool,
 }
 
 /// A way to run a card's agent, which a card names by `id`.
@@ -129,6 +131,9 @@ struct LlmResponse {
     tasks: Option<Vec<Part>>,
     files: Option<Vec<FileChange>>,
     tools: Option<Vec<ToolCall>>,
+    does: Option<String>,
+    why: Option<String>,
+    search: Option<String>,
 }
 
 /// What the agent answered.
@@ -138,6 +143,7 @@ enum Reply {
     Blocked(String),
     Delegate(Vec<Part>),
     Use(Vec<ToolCall>),
+    Wish(SkillWish),
 }
 
 /// Parse the LLM's structured JSON output, or say what is wrong with it.
@@ -159,6 +165,11 @@ fn parse_llm_output(text: &str) -> Result<Reply, String> {
                 }),
                 "blocked" => Ok(Reply::Blocked(resp.reason.unwrap_or_default())),
                 "delegate" => Ok(Reply::Delegate(resp.tasks.unwrap_or_default())),
+                "skill" => Ok(Reply::Wish(SkillWish {
+                    does: resp.does.unwrap_or_default(),
+                    why: resp.why.unwrap_or_default(),
+                    search: resp.search.unwrap_or_default(),
+                })),
                 "use" => match resp.tools.unwrap_or_default() {
                     tools if tools.is_empty() => Err("it uses no tools".into()),
                     tools => Ok(Reply::Use(tools)),
@@ -184,8 +195,9 @@ fn parse_llm_output(text: &str) -> Result<Reply, String> {
 /// path before its content, and a status first.
 ///
 /// `tools` is for an agent that changes files with tools: how many it may use at once,
-/// or 0 if it has to finish. `checks` is whether it can have its work checked.
-fn reply_schema(works_on_files: bool, may_split: bool, tools: Option<u32>, checks: bool, skills: SkillTools) -> String {
+/// or 0 if it has to finish. `checks` is whether it can have its work checked, and
+/// `may_wish` whether it may ask for a skill.
+fn reply_schema(works_on_files: bool, may_split: bool, tools: Option<u32>, checks: bool, skills: SkillTools, may_wish: bool) -> String {
     const TEXT: &str = r#"{"type":"string"}"#;
     fn object(fields: &[(&str, &str)]) -> String {
         let names: Vec<_> = fields.iter().map(|(name, _)| format!("\"{name}\"")).collect();
@@ -225,6 +237,9 @@ fn reply_schema(works_on_files: bool, may_split: bool, tools: Option<u32>, check
     if may_split {
         forms.push(object(&[("status", &delegate), ("tasks", &list(&object(&part)))]));
     }
+    if may_wish {
+        forms.push(object(&[("status", &status("skill")), ("does", TEXT), ("why", TEXT), ("search", TEXT)]));
+    }
     any(&forms)
 }
 
@@ -249,6 +264,7 @@ enum Attempt {
     Done { result: String, files: Vec<FileChange>, raw: String },
     Split { parts: Vec<Part>, raw: String },
     Use { calls: Vec<ToolCall>, raw: String },
+    Wish { wish: SkillWish, raw: String },
 }
 
 /// What to do when the agent is blocked.
@@ -303,6 +319,17 @@ fn delegation_prompt(max_parts: u32) -> String {
          Never delegate what you can answer yourself."
     )
 }
+
+/// What an agent that may ask for a skill is told, after the system prompt.
+const WISH_PROMPT: &str = "\nOne more form is allowed, once:\n  \
+     {\"status\":\"skill\",\"does\":\"<what a written guide should teach you>\",\"why\":\"<what you would get wrong without it>\",\"search\":\"<2 to 4 general words, no names of people or projects>\"}\n\
+     Use it when the task names a format, standard or system whose rules you do not know, and they are not in the files: \
+     a person then looks for a guide on the web, and you go on with it. In that case do not answer \"blocked\", and do not make the rules up. \
+     Never use it for ordinary writing or programming, or for facts that only the person who gave the task can know.";
+
+/// What it is asked once if it says that it is blocked.
+const WISH_OR_BLOCKED: &str = "Why are you blocked? If you lack the rules of a format, standard or system that the task names, \
+     reply now with the form \"skill\", so that a person can look for a guide to it. If it is anything else, reply \"blocked\" again with the reason.";
 
 /// What an agent that may split a card with files is told besides.
 const PART_FILES_PROMPT: &str = "\nAdd \"files\":[\"<path>\"] to a part for the files it may change, \
@@ -503,6 +530,7 @@ impl Pipeline {
             router: None,
             skill_picker: self.skill_picker.clone(),
             skills: self.skills.clone(),
+            may_wish: self.may_wish,
         }
     }
 
@@ -532,6 +560,16 @@ impl Pipeline {
             Ok(skills) => skills,
             Err(outcome) => return outcome,
         };
+        // Its question was answered without words of a person's own.
+        if run.wished && run.reply.is_some() {
+            let names: Vec<_> = skills.iter().map(|s| plain(&s.used.name)).collect();
+            run.add_guidance(&if names.is_empty() {
+                "No skill was found for this. Go on with the task without one.".into()
+            } else {
+                format!("You now have what you asked for, in your instructions: {}. Go on with the task.", names.join(", "))
+            });
+        }
+        let may_wish = self.may_wish(task_id, &run);
         // A board that cannot delegate has no depth, and its agents are not told of it.
         let may_split = self.delegation.filter(|d| {
             matches!(self.kanban.depth(task_id), Ok(Some(depth)) if depth < d.limits.max_depth)
@@ -555,6 +593,9 @@ impl Pipeline {
             if desk.is_some() {
                 system_prompt.push_str(PART_FILES_PROMPT);
             }
+        }
+        if may_wish {
+            system_prompt.push_str(WISH_PROMPT);
         }
         if !skills.is_empty() {
             system_prompt.push_str(&skills::prompt(&skills, skill_tools == SkillTools::Files));
@@ -595,17 +636,18 @@ impl Pipeline {
                 }
             }
         }
+        let mut asked_back = false;
         loop {
             // From here on it can be continued, even if the program dies.
             self.keep(task_id, &run);
             run.attempts += 1;
             let made = match (&desk, self.steps) {
                 (Some(desk), Some(limits)) => {
-                    self.work(task_id, desk, &system_prompt, limits, may_split.is_some(), &mut run)
+                    self.work(task_id, desk, &system_prompt, limits, (may_split.is_some(), may_wish), &mut run)
                 }
                 _ => {
                     run.tally.calls += 1;
-                    self.answer_once(task_id, desk.as_ref(), &system_prompt, may_split.is_some(), &run)
+                    self.answer_once(task_id, desk.as_ref(), &system_prompt, (may_split.is_some(), may_wish), &run)
                 }
             };
             let made = match made {
@@ -630,6 +672,17 @@ impl Pipeline {
                     run.reply = Some(raw);
                     "the agent tried to use tools, which it has none of here".into()
                 }
+                Ok(Attempt::Wish { wish, raw }) if may_wish => {
+                    run.reply = Some(raw);
+                    run.wished = true;
+                    // Asking is not failing.
+                    run.attempts = 0;
+                    return self.save_wish(task_id, wish, run);
+                }
+                Ok(Attempt::Wish { raw, .. }) => {
+                    run.reply = Some(raw);
+                    "the agent asked for a skill, which it may not do here".into()
+                }
                 Ok(Attempt::Split { parts, raw }) => {
                     run.reply = Some(raw);
                     match may_split {
@@ -651,6 +704,14 @@ impl Pipeline {
                         }
                         None => "the agent tried to split this card, which is not allowed here".into(),
                     }
+                }
+                // Models tend to call it blocked when a skill is what they lack.
+                Err(Blocked { reply: Some(raw), unusable: false, .. }) if may_wish && !asked_back => {
+                    asked_back = true;
+                    run.reply = Some(raw);
+                    run.add_guidance(WISH_OR_BLOCKED);
+                    run.attempts = run.attempts.saturating_sub(1);
+                    continue;
                 }
                 Err(Blocked { reason, reply, .. }) => {
                     run.reply = reply;
@@ -897,7 +958,7 @@ impl Pipeline {
         task_id: TaskId,
         desk: Option<&Desk>,
         system_prompt: &str,
-        may_split: bool,
+        (may_split, may_wish): (bool, bool),
         run: &Checkpoint,
     ) -> Result<Result<Attempt, Blocked>, PipelineOutcome> {
         let mut messages = vec![Message::system(system_prompt)];
@@ -908,7 +969,7 @@ impl Pipeline {
             last.content = format!("{}\n\n{}", last.content, desk.describe(&files, run.turns.len() > 1));
             tokens = tokens.max(WORK_OUTPUT_TOKENS);
         }
-        self.call(task_id, &messages, tokens, &reply_schema(desk.is_some(), may_split, None, false, SkillTools::None), run)
+        self.call(task_id, &messages, tokens, &reply_schema(desk.is_some(), may_split, None, false, SkillTools::None, may_wish), run)
     }
 
     /// Let the agent work on the card's files with tools, until it is done or cannot go
@@ -919,7 +980,7 @@ impl Pipeline {
         desk: &Desk,
         system_prompt: &str,
         limits: StepLimits,
-        may_split: bool,
+        (may_split, may_wish): (bool, bool),
         run: &mut Checkpoint,
     ) -> Result<Result<Attempt, Blocked>, PipelineOutcome> {
         let broken = |e: WorkspaceError| self.record_blocked(task_id, e.to_string());
@@ -945,7 +1006,7 @@ impl Pipeline {
                     limits.max_steps
                 ), finished);
             };
-            let schema = reply_schema(true, may_split && !last, Some(if last { 0 } else { limits.max_tools }), desk.checking.is_some(), desk.skill_tools());
+            let schema = reply_schema(true, may_split && !last, Some(if last { 0 } else { limits.max_tools }), desk.checking.is_some(), desk.skill_tools(), may_wish && !last);
             let messages = steps.messages(&opening);
             run.tally.calls += 1;
             match self.call(task_id, &messages, tokens, &schema, run)? {
@@ -1273,7 +1334,35 @@ impl Pipeline {
             asked_at: Timestamp::now(),
             plan,
             changes: None,
+            wish: None,
         }
+    }
+
+    /// Whether the card's agent may ask for a skill: only if nobody chose or picked any for
+    /// it, it opened none by itself, and there is someone to ask later.
+    fn may_wish(&self, task_id: TaskId, run: &Checkpoint) -> bool {
+        self.may_wish
+            && self.skills.is_some()
+            && !self.provider.has_own_skills()
+            && matches!(self.escalation, EscalationMode::Save)
+            && !run.wished
+            && run.skills.is_empty()
+            && run.opened.is_empty()
+            && self.kanban.get(task_id).is_ok_and(|card| card.skills.is_none())
+    }
+
+    /// Leave the card waiting for a person who looks for the skill.
+    fn save_wish(&self, task_id: TaskId, wish: SkillWish, run: Checkpoint) -> PipelineOutcome {
+        let short = |text: &str| one_line(&displayable(text));
+        let wish = SkillWish { does: short(&wish.does), why: short(&wish.why), search: short(&wish.search) };
+        let reason = format!("It asks for a skill: {}. Why: {}", wish.does.trim_end_matches('.'), wish.why);
+        let mut question = self.question(&reason, true, None);
+        question.wish = Some(wish);
+        if let Err(e) = self.kanban.ask(task_id, self.agent_id.clone(), question, run) {
+            return self.record_blocked(task_id, format!("could not save the question: {e}"));
+        }
+        eprintln!("[wyrtloom] task {task_id} asks for a skill");
+        PipelineOutcome::Blocked { task_id, reason }
     }
 
     /// One LLM call: execute and verify. Every call is logged, so retries are
@@ -1294,6 +1383,7 @@ impl Pipeline {
             Ok(Reply::Done { result, files }) => Ok(Attempt::Done { result, files, raw }),
             Ok(Reply::Delegate(parts)) => Ok(Attempt::Split { parts, raw }),
             Ok(Reply::Use(calls)) => Ok(Attempt::Use { calls, raw }),
+            Ok(Reply::Wish(wish)) => Ok(Attempt::Wish { wish, raw }),
             Ok(Reply::Blocked(reason)) => Err(Blocked { reason, reply: Some(raw), unusable: false }),
             Err(parse_err) => {
                 if debug_enabled() {
@@ -1590,16 +1680,17 @@ mod tests {
     #[test]
     fn the_schema_offers_only_what_the_card_may_do() {
         for (files, split) in [(false, false), (true, false), (false, true), (true, true)] {
-            let text = reply_schema(files, split, None, false, SkillTools::None);
+            let text = reply_schema(files, split, None, false, SkillTools::None, split);
             let schema: Value = serde_json::from_str(&text).unwrap();
             let forms = schema["anyOf"].as_array().unwrap();
-            assert_eq!(forms.len(), if split { 3 } else { 2 });
+            assert_eq!(forms.len(), if split { 4 } else { 2 });
+            assert_eq!(text.contains(r#""const":"skill""#), split);
             assert_eq!(forms[0]["properties"].get("files").is_some(), files);
             assert_eq!(text.contains("\"reads\""), files && split);
             assert!(text.starts_with(r#"{"anyOf":[{"type":"object","properties":{"status":"#));
         }
         for (tools, forms) in [(0, 2), (8, 3)] {
-            let text = reply_schema(true, false, Some(tools), tools > 0, SkillTools::Find);
+            let text = reply_schema(true, false, Some(tools), tools > 0, SkillTools::Find, false);
             assert_eq!(text.contains("\"explain\""), tools > 0);
             let schema: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(schema["anyOf"].as_array().unwrap().len(), forms);

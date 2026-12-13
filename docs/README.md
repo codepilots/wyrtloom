@@ -82,6 +82,7 @@ Per the one-repo-per-implementation rule, each plugin and the dashboard document
 | Skills | `wyrtloom-skills` | [skills.md](skills.md) and its README; not published yet |
 | Skill picker | `wyrtloom-skill-picker` | [skills.md](skills.md) and its README; not published yet |
 | Skill check | `wyrtloom-skill-check` | [skills.md](skills.md) and its README; not published yet |
+| Skills from the web | `wyrtloom-skills-hermes`, `wyrtloom-skills-clawhub` | [skills.md](skills.md) and their READMEs; not published yet |
 | Journal | `wyrtloom-journal` | in the folder beside this one, not published yet |
 
 In-tree v0.1 plugins (Ollama provider, SQLite kanban/logger, wasmtime sandbox, tokio bus, CLI

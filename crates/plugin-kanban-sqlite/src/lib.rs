@@ -1676,6 +1676,7 @@ mod tests {
                 asked_at: Timestamp::now(),
                 plan: None,
                 changes: changes.map(|commit| wyrtloom_core::kanban::Proposal { commit, result: "R".into(), check: None, answers: vec![] }),
+                wish: None,
             };
             let open = question.id;
             b.ask(id, "w".into(), question, Checkpoint::new("go")).unwrap();
@@ -1984,6 +1985,7 @@ mod tests {
             asked_at: Timestamp::now(),
             plan: None,
             changes: None,
+            wish: None,
         };
         let qid = question.id;
         let run = Checkpoint { reply: Some("REPLY".into()), attempts: 1, ..Checkpoint::new("p") };
@@ -2180,6 +2182,7 @@ mod tests {
             asked_at: Timestamp::now(),
             plan: Some(plan),
             changes: None,
+            wish: None,
         };
         let qid = question.id;
         b.ask(id, "agent".into(), question, saved()).unwrap();
@@ -2300,6 +2303,7 @@ mod tests {
                 asked_at: Timestamp::now(),
                 plan: None,
                 changes: None,
+                wish: None,
             };
             b.ask(parts[2], "agent".into(), question, saved()).unwrap();
 
@@ -2353,6 +2357,7 @@ mod tests {
             asked_at: Timestamp::now(),
             plan: None,
             changes: None,
+            wish: None,
         };
         let q = question.id;
         b.ask(parts[1], "agent".into(), question, saved()).unwrap();
@@ -2465,6 +2470,7 @@ mod tests {
             asked_at: Timestamp::now(),
             plan: None,
             changes: Some(Proposal { commit: "c0ffee".repeat(7), result: "did it".into(), check: None, answers: vec![] }),
+            wish: None,
         };
         let qid = question.id;
         b.ask(id, "agent".into(), question, saved()).unwrap();

@@ -35,6 +35,7 @@ use wyrtloom_core::sandbox::SandboxRuntime;
 use wyrtloom_core::security::{SecurityModule, SecurityPolicy};
 use wyrtloom_core::skill_checker::SkillChecker;
 use wyrtloom_core::skill_picker::SkillPicker;
+use wyrtloom_core::skill_source::{NamedSource, SkillSource};
 use wyrtloom_core::skill_watch::NamedChecker;
 use wyrtloom_core::skills::SkillStore;
 use wyrtloom_core::settings::{ModelsOffered, Settings as Described, Values};
@@ -119,6 +120,8 @@ pub struct Plugins {
     pub skill_picker: Option<Arc<dyn SkillPicker>>,
     /// All of them judge each version of a skill.
     pub skill_checkers: Vec<NamedChecker>,
+    /// Where skills can be looked for on the web. Empty without a store to keep them.
+    pub skill_sources: Vec<NamedSource>,
     /// Present when serving with a frontend enabled.
     pub frontend: Option<Arc<dyn Frontend>>,
     /// Held while serving: one worker per board, and one writer of the frontend's
@@ -159,6 +162,8 @@ enum Construct {
     SkillPicker(fn(&Values) -> Result<Arc<dyn SkillPicker>>),
     /// Starting it opens nothing.
     SkillCheck(fn(&Values) -> Result<Arc<dyn SkillChecker>>),
+    /// One for each place on the web. Starting it sends nothing.
+    SkillSource(fn(&Values) -> Result<Arc<dyn SkillSource>>),
 }
 
 impl Construct {
@@ -178,6 +183,7 @@ impl Construct {
             Construct::SkillStore(_) => "wyrtloom.skill_store",
             Construct::SkillPicker(_) => "wyrtloom.skill_picker",
             Construct::SkillCheck(_) => "wyrtloom.skill_checker",
+            Construct::SkillSource(_) => "wyrtloom.skill_source",
         }
     }
 
@@ -185,7 +191,12 @@ impl Construct {
     fn is_shared(&self) -> bool {
         matches!(
             self,
-            Construct::Provider(..) | Construct::Workspace(_) | Construct::Check(_) | Construct::Listener(_) | Construct::SkillCheck(_)
+            Construct::Provider(..)
+                | Construct::Workspace(_)
+                | Construct::Check(_)
+                | Construct::Listener(_)
+                | Construct::SkillCheck(_)
+                | Construct::SkillSource(_)
         )
     }
 }
@@ -416,6 +427,24 @@ static CATALOG: &[Builtin] = &[
         needs: |_, _| Ok(vec![]),
         messages: Messages::default,
         construct: Construct::SkillCheck(|values| Ok(Arc::new(wyrtloom_skill_check::Checker::new(values)))),
+    },
+    Builtin {
+        name: "wyrtloom-skills-hermes",
+        version: (0, 1, 0),
+        class: PluginClass::Unsafe,
+        settings: wyrtloom_skills_hermes::settings,
+        needs: |_, _| Ok(wyrtloom_skills_hermes::HOSTS.map(|h| Capability::Network(h.into())).to_vec()),
+        messages: Messages::default,
+        construct: Construct::SkillSource(|_| Ok(Arc::new(wyrtloom_skills_hermes::Hermes::new().map_err(|e| anyhow!(e))?))),
+    },
+    Builtin {
+        name: "wyrtloom-skills-clawhub",
+        version: (0, 1, 0),
+        class: PluginClass::Unsafe,
+        settings: wyrtloom_skills_clawhub::settings,
+        needs: |_, _| Ok(vec![Capability::Network(wyrtloom_skills_clawhub::HOST.into())]),
+        messages: Messages::default,
+        construct: Construct::SkillSource(|_| Ok(Arc::new(wyrtloom_skills_clawhub::ClawHub::new().map_err(|e| anyhow!(e))?))),
     },
     Builtin {
         name: "wyrtloom-check-python",
@@ -931,6 +960,7 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
     let mut members = vec![];
     let mut bus = None;
     let mut skills: Option<Arc<dyn SkillStore>> = None;
+    let mut skill_sources = vec![];
     for (builtin, entry) in selected.iter().filter(|_| serving) {
         let failed = || format!("plugin '{}' failed to start", builtin.name);
         match &builtin.construct {
@@ -947,6 +977,11 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
             }
             Construct::Bus(open) => bus = Some(open(kanban.clone()).with_context(failed)?),
             Construct::SkillStore(open) => skills = Some(open(&plugin_values(entry)?).with_context(failed)?),
+            Construct::SkillSource(open) => skill_sources.push(NamedSource {
+                name: builtin.name.into(),
+                title: (builtin.settings)().title.into(),
+                source: open(&plugin_values(entry)?).with_context(failed)?,
+            }),
             _ => {}
         }
     }
@@ -954,6 +989,7 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
         lock,
         members,
         bus,
+        skill_sources: if skills.is_some() { skill_sources } else { vec![] },
         skills,
         model_router: model_router(&selected, wiring)?,
         skill_picker: skill_picker(&selected, wiring)?,
@@ -1611,6 +1647,18 @@ mod tests {
         let id = config(&format!("{SHIPPED}\n{CHOICE}")).choices[0].id.clone();
         let cfg = config(&format!("{text}\n{hermes}\n{}", entry(&id)));
         assert_refused(&cfg, &in_memory(&cfg), "can run commands");
+    }
+
+    #[test]
+    fn sources_of_skills_need_their_hosts_and_a_store() {
+        let entry = |host: &str| format!("[[plugin]]\nname = \"wyrtloom-skills-clawhub\"\nversion = \"0.1.0\"\nclass = \"unsafe\"\nimplements = [{{ contract = \"wyrtloom.skill_source\", version = \"0.1.0\" }}]\ncapabilities = [{{ kind = \"network\", target = \"{host}\" }}]\n");
+        let cfg = config(&format!("{SHIPPED}\n{}", entry("clawhub.ai")));
+        assert!(boot(&cfg, &in_memory(&cfg)).is_err(), "[security] does not allow it");
+        let open = SHIPPED.replacen("network_allowlist   = [", "network_allowlist   = [\"clawhub.ai\", \"elsewhere.example\", ", 1);
+        let cfg = config(&format!("{open}\n{}", entry("elsewhere.example")));
+        assert!(boot(&cfg, &in_memory(&cfg)).is_err(), "not the host that the plugin declares");
+        let cfg = config(&format!("{open}\n{}", entry("clawhub.ai")));
+        assert!(boot(&cfg, &in_memory(&cfg)).unwrap().1.skill_sources.is_empty(), "there is nothing to keep them in");
     }
 
     #[test]

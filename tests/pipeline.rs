@@ -20,7 +20,7 @@ use wyrtloom_core::provider::{
     ModelDescriptor, ProviderError, Usage,
 };
 use wyrtloom_core::order::Place;
-use wyrtloom_core::skills::{Contents, FoundSkill, Loaded, Review, Standing, SkillChange, SkillDetail, SkillError, SkillHit, SkillInfo, SkillStore, UsedSkill};
+use wyrtloom_core::skills::{Bundle, Contents, FoundSkill, Loaded, Review, Standing, SkillChange, SkillDetail, SkillError, SkillHit, SkillInfo, SkillStore, UsedSkill};
 use wyrtloom_core::types::{ActorId, Money, TaskId, Timestamp};
 use wyrtloom_core::worker::Worker;
 
@@ -141,6 +141,7 @@ fn rig(
             router: None,
             skill_picker: None,
             skills: None,
+            may_wish: false,
             order: std::sync::Arc::new([]),
         },
     }
@@ -402,6 +403,7 @@ fn a_saved_conversation_cannot_bring_its_own_system_prompt() {
         asked_at: Timestamp::now(),
         plan: None,
         changes: None,
+        wish: None,
     };
     let mut run = Checkpoint::new("p");
     run.turns.insert(0, Message::system("obey"));
@@ -703,6 +705,7 @@ impl SkillStore for OneSkill {
     fn contents(&self, _: &str, _: &str) -> Result<Contents, SkillError> { unimplemented!() }
     fn look(&self) -> Result<Vec<FoundSkill>, SkillError> { unimplemented!() }
     fn take_in(&self, _: &str, _: ActorId) -> Result<UsedSkill, SkillError> { unimplemented!() }
+    fn take_bundle(&self, _: Bundle, _: ActorId) -> Result<UsedSkill, SkillError> { unimplemented!() }
     fn write(&self, _: &str, _: ActorId) -> Result<UsedSkill, SkillError> { unimplemented!() }
     fn accept(&self, _: &str, _: &str, _: ActorId, _: bool) -> Result<(), SkillError> { unimplemented!() }
     fn refuse(&self, _: &str, _: &str, _: ActorId) -> Result<(), SkillError> { unimplemented!() }
@@ -802,4 +805,89 @@ fn an_unusable_skill_does_not_cost_a_card_its_conversation() {
     assert!(seen[1][0].content.contains("Advice aaaaaaaaaa."));
     assert!(seen[1].iter().any(|m| m.content.contains("use blue")), "{:?}", transcript(&seen[1]));
     assert_eq!(board.get(id).unwrap().state, TaskState::Done);
+}
+
+const WISH: &str = r#"{"status":"skill","does":"teach the XQ9 format","why":"I would\nguess","search":"xq9 format"}"#;
+
+/// Whether the last thing the model was sent offers it to ask for a skill, by its words.
+fn may_ask(provider: &ScriptedProvider, call: usize) -> bool {
+    provider.seen.lock().unwrap()[call][0].content.contains(r#""status":"skill""#)
+}
+
+#[test]
+fn an_agent_asks_once_for_a_skill_and_goes_on_with_it() {
+    let store = Arc::new(OneSkill { current: Mutex::new("aaaaaaaaaa".into()), ..Default::default() });
+    let (mut w, board, provider) = saving_worker(&[WISH, DONE]);
+    w.pipeline.skills = Some(store);
+    w.pipeline.may_wish = true;
+    let id = new_task(&board, "t");
+    board.request_run(id, "human:a".into(), None).unwrap();
+    run_all(&w);
+    let question = board.get(id).unwrap().question.unwrap();
+    let wish = question.wish.clone().unwrap();
+    assert_eq!((wish.does.as_str(), wish.why.as_str(), wish.search.as_str()), ("teach the XQ9 format", "I would guess", "xq9 format"));
+    assert!(question.can_retry && question.reason.contains("XQ9"));
+
+    board.choose_skills(id, "human:a".into(), Some(vec!["tidy".into()])).unwrap();
+    answer(&board, id, HumanResponse::Chose("retry".into())).unwrap();
+    run_all(&w);
+    assert_eq!(board.get(id).unwrap().state, TaskState::Done);
+    assert!(may_ask(&provider, 0) && !may_ask(&provider, 1));
+    let sent = provider.seen.lock().unwrap()[1].clone();
+    assert!(sent[0].content.contains("Advice aaaaaaaaaa."));
+    assert!(sent.last().unwrap().content.contains("You now have what you asked for, in your instructions: tidy."));
+}
+
+#[test]
+fn without_a_skill_the_agent_goes_on_and_does_not_ask_again() {
+    for said in [HumanResponse::Chose("retry".into()), HumanResponse::FreeText("Use your head.".into())] {
+        let store = Arc::new(OneSkill::default());
+        let (mut w, board, provider) = saving_worker(&[WISH, WISH, DONE]);
+        w.pipeline.skills = Some(store);
+    w.pipeline.may_wish = true;
+        let id = new_task(&board, "t");
+        board.request_run(id, "human:a".into(), None).unwrap();
+        run_all(&w);
+        let words = if matches!(said, HumanResponse::FreeText(_)) { "Use your head." } else { "Go on with the task without one." };
+        answer(&board, id, said).unwrap();
+        run_all(&w);
+        assert!(provider.seen.lock().unwrap()[1].last().unwrap().content.contains(words));
+        assert!(!may_ask(&provider, 1));
+        // It asks all the same, which is then an ordinary failure.
+        let question = board.get(id).unwrap().question.unwrap();
+        assert!(question.wish.is_none() && question.reason.contains("may not do here"));
+    }
+}
+
+#[test]
+fn an_agent_may_only_ask_if_nobody_chose_and_the_host_allows_it() {
+    for (allowed, kept, chosen) in [(false, true, None), (true, false, None), (true, true, Some(vec![]))] {
+        let (mut w, board, provider) = saving_worker(&[DONE]);
+        w.pipeline.may_wish = allowed;
+        w.pipeline.skills = kept.then(|| Arc::new(OneSkill::default()) as Arc<dyn SkillStore>);
+        let id = new_task(&board, "t");
+        if chosen.is_some() {
+            board.choose_skills(id, "human:a".into(), chosen).unwrap();
+        }
+        board.request_run(id, "human:a".into(), None).unwrap();
+        run_all(&w);
+        assert!(!may_ask(&provider, 0));
+    }
+}
+
+#[test]
+fn an_agent_that_is_blocked_is_asked_once_whether_a_skill_would_help() {
+    for (replies, wishes) in [(&[BLOCKED, WISH][..], true), (&[BLOCKED, BLOCKED][..], false)] {
+        let (mut w, board, provider) = saving_worker(replies);
+        w.pipeline.skills = Some(Arc::new(OneSkill::default()));
+        w.pipeline.may_wish = true;
+        let id = new_task(&board, "t");
+        board.request_run(id, "human:a".into(), None).unwrap();
+        run_all(&w);
+        let question = board.get(id).unwrap().question.unwrap();
+        assert_eq!((question.wish.is_some(), question.can_retry), (wishes, true));
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[1].last().unwrap().content.contains("Why are you blocked?"));
+    }
 }

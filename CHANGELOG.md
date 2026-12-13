@@ -2,6 +2,18 @@
 
 ---
 
+## Skills from the web, and agents that ask for one (2026-12-13)
+
+- **Admins can look for skills on the web** and take them in. They wait for a yes like any other. New contract `wyrtloom.skill_source`.
+- **New plugins `wyrtloom-skills-hermes` and `wyrtloom-skills-clawhub`.** Both are off until you turn them on in Settings, and do nothing without `wyrtloom-skills`.
+- **An agent can ask for a skill,** once for each card. Nothing is searched for before an Admin presses *Search*. New setting `[skills] agents_ask`, on, but without effect until one of these plugins is on.
+- **An agent that says it is blocked is asked once whether a skill would help,** if it may ask for one. That is one more call.
+- A skill with the name of one that came from elsewhere is never taken for its new version without a second yes.
+- `SkillStore::take_bundle`, `Version::origin`, `SkillInfo::origin`, `Question::wish`, `Checkpoint::wished`, `Pipeline::may_wish` and `CoreHandles::skill_sources`, which other stores, boards and frontends have to add.
+- **Building now needs `../wyrtloom-skills-hermes` and `../wyrtloom-skills-clawhub`** beside this repo.
+
+---
+
 ## A model can check skills (2026-12-13)
 
 - **New versions of skills can be checked by a model,** which lists what they make an agent do and judges it. Harmful ones are refused, unless you accept them after a second question. New contract `wyrtloom.skill_checker`.

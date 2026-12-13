@@ -58,6 +58,34 @@ pub struct SkillFile {
     pub bytes: usize,
 }
 
+/// Where on the web a skill is from. A later version of it has the same `source` and `id`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    /// The plugin that found it, and what that calls it.
+    pub source: String,
+    pub id: String,
+    /// The exact version there, such as a commit.
+    pub version: String,
+    /// Its page for people.
+    pub address: String,
+}
+
+/// Most files of a skill, and most bytes of all together.
+pub const MAX_FILES: usize = 300;
+pub const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// A skill that a [source](crate::skill_source) downloaded. Nothing in it can be trusted,
+/// and neither can the paths.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Bundle {
+    pub files: Vec<(String, Vec<u8>)>,
+    /// The folder it was in, which by the standard has its name.
+    pub folder: Option<String>,
+    pub origin: Origin,
+    /// What the source itself warns of. A person has to look at these first.
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Standing {
@@ -76,6 +104,9 @@ pub struct Version {
     pub by: ActorId,
     /// Where it came from, for people.
     pub from: String,
+    /// `None` if it is not from the web.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
     pub description: String,
     pub licence: Option<String>,
     /// What it says it needs, in its own words.
@@ -136,6 +167,9 @@ pub struct SkillInfo {
     /// Whether the version in use was accepted without a person, who has not seen it yet.
     #[serde(default)]
     pub unseen: bool,
+    /// Where the newest version from the web is from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
 }
 
 impl SkillInfo {
@@ -244,6 +278,11 @@ pub trait SkillStore: Send + Sync {
     /// Copy a skill that [`look`](Self::look) found. Like any new text it then waits for a
     /// yes. One that the store has already stays as it is.
     fn take_in(&self, path: &str, by: ActorId) -> Result<UsedSkill, SkillError>;
+
+    /// Keep what a source downloaded, within [`MAX_FILES`] and [`MAX_BYTES`]. Like any new
+    /// text it then waits for a yes. If there is a skill of that name that is not from the
+    /// same place, that is a [`Sign`].
+    fn take_bundle(&self, bundle: Bundle, by: ActorId) -> Result<UsedSkill, SkillError>;
 
     /// Take `text` as the `SKILL.md` of a new version. Other files stay as in the one in use.
     fn write(&self, text: &str, by: ActorId) -> Result<UsedSkill, SkillError>;

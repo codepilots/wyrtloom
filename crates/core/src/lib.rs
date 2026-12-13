@@ -29,6 +29,7 @@ pub mod settings;
 pub mod skill_checker;
 pub mod skill_exam;
 pub mod skill_picker;
+pub mod skill_source;
 pub mod skill_watch;
 pub mod skills;
 pub mod steps;

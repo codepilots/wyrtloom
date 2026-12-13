@@ -163,6 +163,21 @@ pub struct Question {
     /// The finished work to look over and merge. `None` for an ordinary question.
     #[serde(default)]
     pub changes: Option<Proposal>,
+    /// The skill it asks for. `None` for an ordinary question. Choose skills for the card
+    /// and answer "retry". Without any, it is told to go on without.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wish: Option<SkillWish>,
+}
+
+/// A skill that an agent would like to have. The words are the model's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillWish {
+    /// What it should teach.
+    pub does: String,
+    /// What the card would gain.
+    pub why: String,
+    /// Words to look for it with. Only a person sends them anywhere.
+    pub search: String,
 }
 
 /// Work that waits for a person to merge it.
@@ -338,6 +353,9 @@ pub struct Checkpoint {
     /// The skills its agent was shown, at the start or in a search.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offered: Vec<UsedSkill>,
+    /// Whether its agent has asked for a skill. It may do so once.
+    #[serde(default)]
+    pub wished: bool,
     /// Unlike the counts above, which are limits, these never start anew.
     #[serde(default)]
     pub tally: Tally,
@@ -364,6 +382,7 @@ impl Checkpoint {
             skill_pick: None,
             opened: vec![],
             offered: vec![],
+            wished: false,
             tally: Tally::default(),
         }
     }

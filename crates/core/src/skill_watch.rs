@@ -341,6 +341,7 @@ mod tests {
             odd: vec![],
             reviews: vec![],
             unseen: false,
+            origin: None,
         }
     }
 
@@ -363,6 +364,7 @@ mod tests {
             on: true,
             projects: vec![],
             unseen: false,
+            origin: None,
         };
         let detail = SkillDetail { skill, versions: [Some(new.clone()), old].into_iter().flatten().collect(), history: vec![] };
         settle(&detail, &new, reviews, without_yes, passed)

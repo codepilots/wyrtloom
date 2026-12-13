@@ -61,6 +61,7 @@ impl LlmProvider for Scripted {
 }
 
 struct Rig {
+    may_wish: bool,
     dir: TempDir,
     board: Arc<SqliteKanbanBoard>,
     workspace: Arc<GitWorkspace>,
@@ -106,6 +107,7 @@ fn rig(reply: impl Fn(&str) -> String + Send + Sync + 'static) -> Rig {
         hub: None,
         others: vec![],
         router: None,
+        may_wish: false,
         skills: None,
         skill_picker: None,
         dir,
@@ -134,6 +136,7 @@ impl Rig {
                 others: self.others.clone(),
                 router: self.router.clone(),
                 skills: self.skills.clone(),
+                may_wish: self.may_wish,
                 skill_picker: self.skill_picker.clone(),
                 order: std::sync::Arc::new([]),
             },
@@ -1687,4 +1690,28 @@ fn another_model_can_pick_and_one_that_is_too_long_is_left_out() {
     assert_eq!((small.seen.lock().unwrap().len(), r.provider.seen.lock().unwrap().len()), (1, 1));
     assert!(system(&r, 0).contains("Say Hail") && !system(&r, 0).contains("word word"));
     assert!(reasons(&r, id).iter().any(|n| n.contains("without the skill invoices that was picked: it is too long")));
+}
+
+#[test]
+fn an_agent_with_tools_may_ask_for_a_skill_and_keeps_its_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = stepper(|n, last| match n {
+        0 => uses(r#"{"tool":"write","path":"a","content":"begun\n"}"#),
+        1 => r#"{"status":"skill","does":"how we greet","why":"I would guess","search":"greeting"}"#.into(),
+        _ => {
+            assert!(last.contains("You now have what you asked for") || n > 2, "{last}");
+            FINISHED.into()
+        }
+    });
+    let r = Rig { may_wish: true, skills: Some(skill_store(dir.path())), ..r };
+    let id = r.card("count to three", &["a"], &[]);
+    r.run_all();
+    let question = r.get(id).question.unwrap();
+    assert_eq!(question.wish.unwrap().search, "greeting");
+    r.board.choose_skills(id, "human:a".into(), Some(vec!["greetings".into()])).unwrap();
+    r.board.answer(id, question.id, "human:a".into(), HumanResponse::Chose("retry".into())).unwrap();
+    r.run_all();
+    let asked = r#""status":"skill""#;
+    assert!(system(&r, 0).contains(asked) && !system(&r, 2).contains(asked) && system(&r, 2).contains("Say Hail"));
+    assert!(r.get(id).question.unwrap().changes.is_some());
 }

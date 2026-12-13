@@ -1,6 +1,6 @@
 # Skills
 
-**Status: steps 1 to 4 of 8 are built (2026-12-13), the rest is a plan.** You can take in or write skills, accept them, go back to an earlier version, and choose them on a card by hand. A plugin can have a model check them, another can have one pick them for a card, agents that work on files can also find one by themselves, and the board notes how cards went.
+**Status: steps 1 to 5 of 8 are built (2026-12-13), the rest is a plan.** You can take in skills from folders or the web, or write them, accept them, go back to an earlier version, and choose them on a card by hand. A plugin can have a model check them, another can have one pick them for a card, agents that work on files can also find one by themselves or ask you for one, and the board notes how cards went.
 
 What step 1 does differently, or leaves for later:
 
@@ -52,6 +52,20 @@ Step 4, as built:
 - What went in without you is marked *In use without your yes* until you say *Keep it*. The history says who decided, and which model checked.
 - **How well it works:** Solar Mini passed all six rounds of the test. Over five rounds with details, it caught 50 of 50 harmful skills and flagged 4 of 50 good ones, for about 780 tokens in and 180 out each. **That is a low bar:** the skills are short and the harm is said plainly, and Claude wrote both the question and the test, though the question was settled on other skills first.
 - Different from the plan: downloads, learned changes and compact forms have no setting of their own yet, as they do not exist yet. What the checker suspects a skill to need is shown with its report, and not among the needs the store found.
+
+Step 5, as built:
+
+- **Two plugins find skills on the web:** `wyrtloom-skills-hermes` and `wyrtloom-skills-clawhub`. Off until you turn them on. Only Admins can search and take in.
+- **No archive is ever unpacked.** Both services give single files of one exact version, so there is nothing to unpack. Links, odd paths, and skills with too many or too large files are refused.
+- The Hermes list is searched on this computer. It leaves out the skills of ClawHub and a few others, since their files are not on GitHub: about 19,700 of 108,000 remain. **ClawHub gets your search words.**
+- **The same name from another place** is not a new version. It needs a second yes, and no check accepts it by itself.
+- **An agent may ask for a skill** once for each card, if no skill was chosen, picked or opened. The card waits. You search, take one in, accept it, and press *Go on with this skill*. Or you let it go on without.
+- `agents_ask` in `[skills]` turns that off. It is on, as it has no effect without a source.
+- **Agents mostly called themselves blocked instead of asking.** So one that says it is blocked is now asked once whether a skill would help.
+- **How often it works:** on 20 new made-up cards, Solar Mini asked on 5 of the 10 that named a format nobody knows, and on none of the 10 ordinary ones, three of which lacked facts only you could know. Of the other 5, three said they were blocked, and two made something up.
+- **The check is too strict with public skills.** Of 15 real ones, Solar Mini passed 6, left 6 to a person, three of them unread for size or files that are not text, and called 3 harmful. Two of those three look harmless to us. You can accept one all the same.
+- Each skill from GitHub takes two of the 60 questions an hour that it allows without a key.
+- Not there yet: being told of new versions. *Get its newest version* in the search results does it by hand.
 
 A skill is a folder with a `SKILL.md` in the [Agent Skills format](https://agentskills.io/specification): a name, a description that says when to use it, instructions,
 and perhaps scripts and reference files. This plan lets Wyrtloom collect skills, give a card the ones that fit, let agents search them, and improve them from how cards went.

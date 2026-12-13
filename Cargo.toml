@@ -80,6 +80,8 @@ wyrtloom-review-tests       = { path = "../wyrtloom-review-tests" }
 wyrtloom-skills             = { path = "../wyrtloom-skills" }
 wyrtloom-skill-picker       = { path = "../wyrtloom-skill-picker" }
 wyrtloom-skill-check        = { path = "../wyrtloom-skill-check" }
+wyrtloom-skills-hermes      = { path = "../wyrtloom-skills-hermes" }
+wyrtloom-skills-clawhub     = { path = "../wyrtloom-skills-clawhub" }
 wyrtloom-secret-scan        = { path = "../wyrtloom-secret-scan" }
 wyrtloom-stall-watch        = { path = "../wyrtloom-stall-watch" }
 plugin-sandbox-wasmtime     = { path = "crates/plugin-sandbox-wasmtime" }

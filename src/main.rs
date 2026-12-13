@@ -227,6 +227,7 @@ fn serve(
             router: plugins.model_router.clone(),
             skill_picker: plugins.skill_picker.clone(),
             skills: plugins.skills.clone(),
+            may_wish: cfg.skills.agents_ask && !plugins.skill_sources.is_empty(),
             order: usual.order.clone(),
             hub: hub.clone(),
             logger: plugins.logger.clone(),
@@ -261,8 +262,13 @@ fn serve(
                 println!("[boot] {}", if status.passed { "those found fine may go without a person's yes, as [skills] says" } else { "a person still says yes to each, as the check has not passed its test" });
             }
         }
-        None if cfg.skills != Default::default() => println!("[boot] a person says yes to each skill, as nothing checks them"),
+        None if cfg.skills.new == SkillMode::Check || cfg.skills.updates == SkillMode::Check => println!("[boot] a person says yes to each skill, as nothing checks them"),
         None => {}
+    }
+    let skill_sources = plugins.skill_sources.clone();
+    if !skill_sources.is_empty() {
+        let titles: Vec<_> = skill_sources.iter().map(|s| s.title.as_str()).collect();
+        println!("[boot] Admins may look for skills on the web: {}", titles.join(", "));
     }
     let core = CoreHandles {
         providers: plugins.providers.iter().map(|p| p.info.clone()).chain(picked.clone()).collect(),
@@ -273,6 +279,7 @@ fn serve(
         workspace: plugins.workspace.clone(),
         skills: plugins.skills.clone(),
         skill_checks,
+        skill_sources,
         config_path: wiring.config_path,
     };
     for note in plugins::notes(cfg)? {
@@ -384,6 +391,7 @@ fn demo(plugins: Plugins) -> anyhow::Result<()> {
         router: None,
         skill_picker: None,
         skills: None,
+        may_wish: false,
         others: vec![],
         order: Arc::new([]),
     };
