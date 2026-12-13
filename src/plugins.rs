@@ -21,6 +21,7 @@ use wyrtloom_core::check::Checker;
 use wyrtloom_core::bootstrap::{BootstrappedSystem, Bootstrapper};
 use wyrtloom_core::escalation::HumanEscalation;
 use wyrtloom_core::frontend::{Frontend, ProviderInfo};
+use wyrtloom_core::model_router::{ModelRouter, AUTO};
 use wyrtloom_core::hub::Member;
 use wyrtloom_core::kanban::KanbanBoard;
 use wyrtloom_core::listener::Listener;
@@ -106,6 +107,8 @@ pub struct Plugins {
     pub members: Vec<Member>,
     /// Present when serving with the plugin enabled.
     pub bus: Option<Arc<dyn MessageBus>>,
+    /// Picks a model for cards that leave it to the host, if one is enabled.
+    pub model_router: Option<Arc<dyn ModelRouter>>,
     /// Present when serving with a frontend enabled.
     pub frontend: Option<Arc<dyn Frontend>>,
     /// Held while serving: one worker per board, and one writer of the frontend's
@@ -138,6 +141,9 @@ enum Construct {
     Listener(fn(&Values) -> Result<Arc<dyn Listener>>),
     /// It keeps its messages on the board.
     Bus(fn(Arc<dyn KanbanBoard>) -> Result<Arc<dyn MessageBus>>),
+    /// Starting it opens nothing.
+    #[cfg_attr(not(feature = "switchyard"), allow(dead_code))]
+    ModelRouter(fn(&Values) -> Result<Arc<dyn ModelRouter>>),
 }
 
 impl Construct {
@@ -153,6 +159,7 @@ impl Construct {
             Construct::Check(_) => "wyrtloom.check",
             Construct::Listener(_) => "wyrtloom.listener",
             Construct::Bus(_) => "wyrtloom.bus",
+            Construct::ModelRouter(_) => "wyrtloom.model_router",
         }
     }
 
@@ -472,6 +479,18 @@ static CATALOG: &[Builtin] = &[
         messages: Messages::default,
         construct: Construct::Bus(|board| Ok(Arc::new(LocalBus::new(board, Default::default())?))),
     },
+    #[cfg(feature = "switchyard")]
+    Builtin {
+        name: "wyrtloom-router-switchyard",
+        version: (0, 1, 0),
+        class: PluginClass::Safe,
+        settings: wyrtloom_router_switchyard::settings,
+        needs: |_, _| Ok(vec![]),
+        messages: Messages::default,
+        construct: Construct::ModelRouter(|values| {
+            Ok(Arc::new(wyrtloom_router_switchyard::Switchyard::new(values).map_err(|e| anyhow!(e))?))
+        }),
+    },
 ];
 
 /// A SQLite plugin writes its database and, beside it, SQLite's journal files.
@@ -563,6 +582,7 @@ fn verify<'a>(cfg: &'a Config, wiring: &Wiring) -> Result<(BootstrappedSystem, S
         ensure!(provides("wyrtloom.bus"), "plugin '{}' needs an enabled [[plugin]] that provides wyrtloom.bus", listener.name);
     }
     check_orders(&selected, wiring)?;
+    model_router(&selected, wiring)?;
     topics(cfg)?;
     // Locks and branches cannot hold an agent that has a terminal of its own.
     let runs_commands = selected.iter().any(|(b, _)| b.runs_commands(wiring));
@@ -617,6 +637,36 @@ fn check_orders(selected: &Selected, wiring: &Wiring) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The plugin that picks models, if one is enabled. A model has a say in what it picks, so it
+/// may only pick what a person set up, and nothing that can do more than other cards can.
+fn model_router(selected: &Selected, wiring: &Wiring) -> Result<Option<Arc<dyn ModelRouter>>> {
+    let found = selected.iter().find_map(|(b, entry)| match &b.construct {
+        Construct::ModelRouter(open) => Some((b.name, open, entry)),
+        _ => None,
+    });
+    let Some((name, open, entry)) = found else { return Ok(None) };
+    let router = open(&plugin_values(entry)?).with_context(|| format!("plugin '{name}' failed to start"))?;
+    ensure!(
+        !wiring.choices.iter().any(|c| c.id == AUTO),
+        "plugin '{name}' needs the name '{AUTO}' for itself; give the [[provider_choice]] '{AUTO}' another id"
+    );
+    for choice in router.picks().into_iter().chain(router.asks()) {
+        let section = match &choice {
+            None => &wiring.provider,
+            Some(id) => {
+                let found = wiring.choices.iter().find(|c| c.id == *id);
+                &found.with_context(|| format!("plugin '{name}' uses the model choice '{id}', which does not exist"))?.provider
+            }
+        };
+        ensure!(
+            !provider_named(selected, &section.name).is_some_and(|b| b.runs_commands(wiring)),
+            "plugin '{name}' may not use '{}', as it can run commands; only a person may choose that",
+            choice.as_deref().unwrap_or("the usual provider")
+        );
+    }
+    Ok(Some(router))
 }
 
 fn provider_named(selected: &Selected, name: &str) -> Option<&'static Builtin> {
@@ -807,6 +857,7 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
         lock,
         members,
         bus,
+        model_router: model_router(&selected, wiring)?,
         providers,
         kanban,
         logger: start(logger, wiring)?,
@@ -1614,5 +1665,50 @@ mod tests {
         let end = start + text[start..].find('\n').unwrap();
         let cfg = config(&format!("{}{}", &text[..start], &text[end..]));
         assert!(standing(&cfg)[0].needs_confirmation() && !checks_required(&cfg));
+    }
+
+    #[cfg(feature = "switchyard")]
+    mod routing {
+        use super::*;
+
+        const ENTRY: &str = "[[plugin]]\nname = \"wyrtloom-router-switchyard\"\nversion = \"0.1.0\"\nclass = \"safe\"\nimplements = [{ contract = \"wyrtloom.model_router\", version = \"0.1.0\" }]\n";
+
+        fn with(choices: &str, easy: &str, hard: &str, judge: &str) -> Config {
+            let choices = choices.replace("127.0.0.1", "localhost");
+            config(&format!("{SHIPPED}\n{choices}\n{ENTRY}[plugin.settings]\neasy = \"{easy}\"\nhard = \"{hard}\"\njudge = \"{judge}\"\n"))
+        }
+
+        fn id() -> String {
+            config(&format!("{SHIPPED}\n{CHOICE}")).choices[0].id.clone()
+        }
+
+        #[test]
+        fn it_starts_with_models_that_exist() {
+            let cfg = with(CHOICE, "", &id(), "");
+            let (_, plugins) = boot(&cfg, &in_memory(&cfg)).unwrap();
+            assert_eq!(plugins.model_router.unwrap().picks(), [None, Some(id())]);
+        }
+
+        #[test]
+        fn it_is_refused_with_models_that_do_not_or_a_choice_of_its_own_name() {
+            for (easy, hard, judge) in [("gone", "", ""), ("", "gone", ""), (&id(), "", "gone")] {
+                let cfg = with(CHOICE, easy, hard, judge);
+                assert!(could_boot(&cfg, &in_memory(&cfg)).is_err_and(|e| format!("{e:#}").contains("'gone', which does not exist")));
+            }
+            let cfg = with(CHOICE, "", "", "");
+            assert_refused(&cfg, &in_memory(&cfg), "two different models");
+            let cfg = with(&CHOICE.replace(&format!("\"{}\"", id()), "\"auto\""), "", "auto", "");
+            assert_refused(&cfg, &in_memory(&cfg), "another id");
+        }
+
+        #[test]
+        fn it_never_gets_a_provider_that_runs_commands() {
+            let hermes = CHOICE.replace("ollama", "hermes").replace("127.0.0.1", "localhost");
+            let text = SHIPPED
+                .replace("enabled      = false\nname         = \"wyrtloom-provider-hermes\"", "name = \"wyrtloom-provider-hermes\"")
+                .replace("allow_shell = false", "allow_shell = true");
+            let cfg = config(&format!("{text}\n{hermes}\n{ENTRY}[plugin.settings]\nhard = \"{}\"\n", id()));
+            assert_refused(&cfg, &in_memory(&cfg), "can run commands");
+        }
     }
 }

@@ -32,7 +32,8 @@ each component documents itself in its own repo (linked below).
 - **[git-and-locks.md](git-and-locks.md)** — a Git branch per card, and file locks: how agents change files
 - **[choosing-plugins.md](choosing-plugins.md)** — the pattern for several plugins of one kind: offers, a choice, and a router
 - **[workspaces.md](workspaces.md)** — choosing a plugin for each project's files: Git or plain folders. Repositories from an address are not built yet
-- **[choosing-models.md](choosing-models.md)** — picking a model first, and which provider pays for it in which order. A design, not built
+- **[choosing-models.md](choosing-models.md)** — picking a model first, and which provider pays for it in which order
+- **[routing.md](routing.md)** — letting a plugin pick the model for a card
 - **[agent-loop.md](agent-loop.md)** — several tools in one run: how agents look around, change files and correct themselves
 - **[checks.md](checks.md)** — running and judging a project's tests, and recording the result, for Python so far, with the
   [research behind it](checks-research.md)
@@ -76,6 +77,7 @@ Per the one-repo-per-implementation rule, each plugin and the dashboard document
 | Tests after merging | `wyrtloom-recheck-merged` | in the folder beside this one, not published yet |
 | Cards for failing tests | `wyrtloom-fix-tests` | in the folder beside this one, not published yet |
 | Notifications | `wyrtloom-notify-webhook` | in the folder beside this one, not published yet |
+| Model picker | `wyrtloom-router-switchyard` | [routing.md](routing.md) and its README; not published yet |
 | Journal | `wyrtloom-journal` | in the folder beside this one, not published yet |
 
 In-tree v0.1 plugins (Ollama provider, SQLite kanban/logger, wasmtime sandbox, tokio bus, CLI

@@ -611,6 +611,13 @@ impl KanbanBoard for SqliteKanbanBoard {
         })
     }
 
+    fn note(&self, id: TaskId, actor: ActorId, text: String) -> Result<(), KanbanError> {
+        self.in_transaction(|conn| {
+            let state = get_inner(conn, id)?.state;
+            record(conn, id, &state, &state, actor, Some(text))
+        })
+    }
+
     fn messages(&self) -> Option<&dyn MessageStore> {
         Some(self)
     }

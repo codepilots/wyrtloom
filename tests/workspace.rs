@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use plugin_kanban_sqlite::SqliteKanbanBoard;
 use plugin_logger_sqlite::SqliteCallLogger;
 use tempfile::TempDir;
+use wyrtloom_core::provider::Message as Said;
+use wyrtloom_core::model_router::{CardToRoute, Choice, ModelRouter, Pick, Question, RouteError, Turn, AUTO};
 use wyrtloom_core::check::{CheckError, Checked, Checker, Checks, Failure, Fault, Job, Measured, Place, Verdict};
 use wyrtloom_core::escalation::HumanResponse;
 use wyrtloom_core::hub::{Hub, Member};
@@ -65,6 +67,7 @@ struct Rig {
     checks: Option<Arc<Checks>>,
     hub: Option<Arc<Hub>>,
     others: Vec<Model>,
+    router: Option<Arc<dyn ModelRouter>>,
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -97,6 +100,7 @@ fn rig(reply: impl Fn(&str) -> String + Send + Sync + 'static) -> Rig {
         checks: None,
         hub: None,
         others: vec![],
+        router: None,
         dir,
     }
 }
@@ -121,6 +125,7 @@ impl Rig {
                 checks: self.checks.clone(),
                 hub: self.hub.clone(),
                 others: self.others.clone(),
+                router: self.router.clone(),
                 order: std::sync::Arc::new([]),
             },
             poll: Duration::from_millis(5),
@@ -1339,4 +1344,134 @@ fn a_card_runs_with_the_provider_it_was_given() {
     // The usual one again.
     r.board.choose_provider(gone, "human:a".into(), None).unwrap();
     assert!(r.get(gone).history.last().unwrap().reason.as_deref().unwrap().contains("the usual provider"));
+}
+
+/// Asks "small" how hard a card is, and picks what it answers.
+struct Asker {
+    cards: Mutex<Vec<CardToRoute>>,
+}
+
+impl ModelRouter for Asker {
+    fn picks(&self) -> Vec<Choice> {
+        vec![None, Some("big".into()), Some("small".into())]
+    }
+    fn asks(&self) -> Option<Choice> {
+        Some(Some("small".into()))
+    }
+    fn route(&self, card: &CardToRoute, replies: &[Result<String, String>]) -> Result<Turn, RouteError> {
+        let pick = |choice: Choice, why: &str| Ok(Turn::Pick(Pick { choice, why: why.into() }));
+        match replies {
+            [] => {
+                self.cards.lock().unwrap().push(card.clone());
+                let messages = vec![Said::user(format!("JUDGE {}", card.prompt))];
+                Ok(Turn::Ask(Question { messages, schema: "{}".into(), max_output_tokens: 9 }))
+            }
+            [Ok(said)] if said == "more" => Ok(Turn::Ask(Question { messages: vec![Said::user("JUDGE")], schema: "{}".into(), max_output_tokens: 9 })),
+            [Ok(said), ..] if said == "more" => self.route(card, &[Ok("more".into())]),
+            [Ok(said), ..] if said == "usual" => pick(None, "plain"),
+            [Ok(said), ..] => pick(Some(said.clone()), "it is\nhard\u{202e}"),
+            [Err(why), ..] => pick(Some("big".into()), why),
+        }
+    }
+}
+
+/// A rig with the models `big` and `small`, the second of which also judges as `judge` says.
+fn routed(judge: &'static str) -> (Rig, Arc<Scripted>, Arc<Scripted>, Arc<Asker>) {
+    let model = |id: &str, provider: &Arc<Scripted>| Model {
+        id: id.into(),
+        provider: provider.clone(),
+        profile: TaskProfile { model: id.into(), ..TaskProfile::default_v01() },
+        steps: None,
+        order: Arc::new([]),
+    };
+    let scripted = |reply: Box<dyn Fn(&str) -> String + Send + Sync>| Arc::new(Scripted { reply, seen: Mutex::default() });
+    let big = scripted(Box::new(|last| if last.contains("go on") { writes("a", "by big") } else { r#"{"status":"blocked","reason":"unsure"}"#.into() }));
+    let small = scripted(Box::new(move |last| if last.starts_with("JUDGE") { judge.into() } else { writes("a", "by small") }));
+    let asker = Arc::new(Asker { cards: Mutex::default() });
+    let others = vec![model("big", &big), model("small", &small)];
+    let r = Rig { others, router: Some(asker.clone()), ..rig(|_| writes("a", "by usual")) };
+    (r, big, small, asker)
+}
+
+fn auto(r: &Rig) -> TaskId {
+    let id = r.card("change it", &["a"], &[]);
+    r.board.choose_provider(id, "human:a".into(), Some(AUTO.into())).unwrap();
+    id
+}
+
+#[test]
+fn a_router_picks_the_model_and_the_card_keeps_it() {
+    let (r, big, small, asker) = routed("big");
+    let id = auto(&r);
+    r.run_all();
+    let card = r.get(id);
+    let said: Vec<_> = card.history.iter().filter_map(|h| h.reason.as_deref()).collect();
+    assert!(said.contains(&"picked big: it is hard"), "{said:?}");
+    assert_eq!(asker.cards.lock().unwrap()[0], CardToRoute { title: "change it".into(), prompt: "change it".into(), files: vec!["a".into()], checked: false });
+    // The question is a call of the card like any other.
+    let models = |r: &Rig| r.logger.calls_for(id).unwrap().iter().map(|c| c.model.clone()).collect::<Vec<_>>();
+    assert_eq!(models(&r), ["small", "big"]);
+    assert_eq!(card.provider.as_deref(), Some(AUTO));
+    // Going on does not ask again.
+    let question = card.question.unwrap().id;
+    r.board.answer(id, question, "human:a".into(), HumanResponse::FreeText("go on".into())).unwrap();
+    r.run_all();
+    assert_eq!(models(&r), ["small", "big", "big"]);
+    assert_eq!((big.seen.lock().unwrap().len(), small.seen.lock().unwrap().len()), (2, 1));
+    r.merge(id);
+    assert_eq!(r.merged("a"), "by big");
+}
+
+#[test]
+fn a_router_may_pick_the_usual_model_and_only_what_it_named() {
+    let (r, ..) = routed("usual");
+    let id = auto(&r);
+    r.run_all();
+    r.merge(id);
+    assert_eq!(r.merged("a"), "by usual");
+    for (judge, why) in [("hermes", "may not pick"), ("more", "asked too much")] {
+        let (r, big, ..) = routed(judge);
+        let id = auto(&r);
+        r.run_all();
+        let reason = r.get(id).block_reason.unwrap().reason;
+        assert!(reason.contains(why) && reason.contains("choose one yourself"), "{reason}");
+        assert!(big.seen.lock().unwrap().is_empty() && r.provider.seen.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn cards_that_chose_a_model_are_not_routed() {
+    let (r, _, _, asker) = routed("big");
+    let (usual, small) = (r.card("one", &["a"], &[]), r.card("two", &["b"], &[]));
+    r.board.choose_provider(small, "human:a".into(), Some("small".into())).unwrap();
+    r.run_all();
+    assert!(asker.cards.lock().unwrap().is_empty());
+    assert_eq!(r.logger.calls_for(small).unwrap()[0].model, "small");
+    // Without a router nothing is picked, and it is not run by the usual one instead.
+    let r = Rig { router: None, ..r };
+    r.board.cancel(usual, "human:a".into()).ok();
+    let id = r.card("three", &["c"], &[]);
+    r.board.choose_provider(id, "human:a".into(), Some(AUTO.into())).unwrap();
+    r.run_all();
+    assert!(r.get(id).block_reason.unwrap().reason.contains("'auto'"));
+}
+
+#[test]
+fn a_person_can_stop_a_card_while_its_model_is_picked() {
+    let (mut r, big, ..) = routed("big");
+    let (board, stopped) = (r.board.clone(), Arc::new(Mutex::new(None)));
+    let id = stopped.clone();
+    let judge = Scripted {
+        reply: Box::new(move |_| {
+            board.cancel(id.lock().unwrap().unwrap(), "human:a".into()).unwrap();
+            "big".into()
+        }),
+        seen: Mutex::default(),
+    };
+    r.others[1].provider = Arc::new(judge);
+    let id = auto(&r);
+    *stopped.lock().unwrap() = Some(id);
+    r.run_all();
+    assert!(r.get(id).question.unwrap().reason.contains("Stopped by a person"));
+    assert!(big.seen.lock().unwrap().is_empty());
 }

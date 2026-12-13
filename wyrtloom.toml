@@ -262,6 +262,9 @@ listens      = [{ topic = "work.finished", version = "1.0", answers = true, requ
 # Turn them on in the dashboard's Settings, which shows what each wants and writes its entry
 # here. For entries written by hand see docs/plugin-messages.md.
 
+# wyrtloom-router-switchyard picks a model for cards that choose "auto". It is turned on in
+# Settings too, if the host was built with it. See docs/routing.md.
+
 # The dashboard: a frontend that shows the core's state and queues task runs. It
 # starts with `wyrtloom serve`, never with the demo. Set enabled = false to serve
 # without it. See docs/runtime.md for how to create the first user.

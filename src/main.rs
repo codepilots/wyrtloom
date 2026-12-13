@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use plugins::{Mode, Plugins, Wiring};
 use settings::HostSettings;
-use wyrtloom_core::frontend::{CoreHandles, ReadOnlyLog};
+use wyrtloom_core::frontend::{CoreHandles, ProviderInfo, ReadOnlyLog};
+use wyrtloom_core::model_router::AUTO;
 use wyrtloom_config::{Config, DelegationMode, DelegationSection};
 use wyrtloom_core::kanban::Limits;
 use wyrtloom_core::check::Checks;
@@ -147,6 +148,20 @@ fn serve(
             println!("[boot]   in order: {} {}{limit}", place.name, place.model);
         }
     }
+    let picked = plugins.model_router.as_ref().map(|r| {
+        let named = |c: &Option<String>| c.clone().unwrap_or_else(|| "the usual".into());
+        let names: Vec<_> = r.picks().iter().map(named).collect();
+        let asked = r.asks().map(|c| format!(", and {} reads the card to decide", named(&c))).unwrap_or_default();
+        ProviderInfo {
+            id: Some(AUTO.into()),
+            name: AUTO.into(),
+            model: format!("picks {} for each card{asked}", names.join(" or ")),
+            runs_commands: false,
+        }
+    });
+    if let Some(picked) = &picked {
+        println!("[boot] cards may choose {AUTO}: it {}", picked.model);
+    }
     match delegation {
         None => println!("[boot] agents may not split their cards"),
         Some(d) => {
@@ -182,14 +197,16 @@ fn serve(
             checks: checks.clone(),
             limits: limits(&cfg.delegation),
             // One that can run commands is for a person to choose.
-            providers: plugins.providers.iter().filter(|p| !p.info.runs_commands).filter_map(|p| p.info.id.clone()).collect(),
+            providers: (plugins.providers.iter().filter(|p| !p.info.runs_commands).filter_map(|p| p.info.id.clone()))
+                .chain(plugins.model_router.as_ref().map(|_| AUTO.into()))
+                .collect(),
             standing,
             published: Default::default(),
             bus: Default::default(),
         })
     });
     let core = CoreHandles {
-        providers: plugins.providers.iter().map(|p| p.info.clone()).collect(),
+        providers: plugins.providers.iter().map(|p| p.info.clone()).chain(picked.clone()).collect(),
         recorder,
         settings: Some(Arc::new(HostSettings::new(cfg.clone(), wiring.config_path.clone(), plugins.bus.clone()))),
         board: plugins.kanban.clone(),
@@ -214,6 +231,7 @@ fn serve(
             kanban: plugins.kanban.clone(),
             provider: usual.provider.clone(),
             others: others.to_vec(),
+            router: plugins.model_router.clone(),
             order: usual.order.clone(),
             hub: hub.clone(),
             logger: plugins.logger.clone(),
@@ -324,6 +342,7 @@ fn demo(plugins: Plugins) -> anyhow::Result<()> {
         steps: None,
         checks: None,
         hub: None,
+        router: None,
         others: vec![],
         order: Arc::new([]),
     };

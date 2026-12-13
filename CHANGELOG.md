@@ -2,6 +2,15 @@
 
 ---
 
+## A plugin can pick the model (2026-12-13)
+
+- **Cards can choose `auto`.** A plugin then picks one of the models you set up and says why. New contract `wyrtloom.model_router`, described in `docs/routing.md`.
+- **New plugin `wyrtloom-router-switchyard`,** which uses NVIDIA's `switchyard-libsy`. It is only built in with `--features switchyard`, which needs Rust 1.96.1.
+- `KanbanBoard::note` adds a line to a card's history, and `Checkpoint::pick` keeps the model for when the card goes on.
+- **Building now needs `../wyrtloom-router-switchyard`** beside this repo, also without the feature.
+
+---
+
 ## A chat in the terminal (2026-12-13)
 
 - **New program `wyrtloom-chat`,** in a repository of its own: opens the folder you are in as a project, and turns messages into cards.

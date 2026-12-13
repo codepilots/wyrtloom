@@ -24,6 +24,7 @@ use crate::check::{Checked, Checks};
 use crate::hub::{Gate, Hub};
 use crate::inspect;
 use crate::messages::{Saved, Stand};
+use crate::model_router::{CardToRoute, ModelRouter, Pick, Turn, AUTO, MAX_QUESTIONS};
 use crate::logger::{CallLog, CallLogger, CallOutcome, MAX_OUTPUT_BYTES};
 use crate::order::Place;
 use crate::profile::TaskProfile;
@@ -58,6 +59,8 @@ pub struct Pipeline {
     pub others: Vec<Model>,
     /// Where calls go instead of to `provider`, first to last. Empty: only there.
     pub order: Arc<[Place]>,
+    /// Picks one of `others` or the usual model for cards that choose [`AUTO`].
+    pub router: Option<Arc<dyn ModelRouter>>,
 }
 
 /// A way to run a card's agent, which a card names by `id`.
@@ -77,6 +80,9 @@ const SEND_BACK: u32 = 2;
 
 /// The smallest output budget in which an agent can write out changed files.
 const WORK_OUTPUT_TOKENS: u32 = 8192;
+
+/// The longest reason for a model that is shown.
+const MAX_WHY_CHARS: usize = 500;
 
 /// Room for judging a dozen pieces of code.
 const INSPECT_OUTPUT_TOKENS: u32 = 4096;
@@ -339,8 +345,8 @@ impl Pipeline {
         // a task a host already advanced (e.g. already Ready) rather than
         // failing on a now-illegal Backlog→Todo move. We never walk a task that
         // is already Running/Blocked/Done — those are not re-claimable.
-        let (state, chosen) = match self.kanban.get(task_id) {
-            Ok(t) => (t.state, t.provider),
+        let (state, chosen, work) = match self.kanban.get(task_id) {
+            Ok(t) => (t.state, t.provider, t.work),
             Err(_) => {
                 return PipelineOutcome::Blocked {
                     task_id,
@@ -376,15 +382,97 @@ impl Pipeline {
             return self.record_blocked(task_id, "running transition failed".into());
         }
         eprintln!("[wyrtloom] task {} running", task_id);
-        let Some(chosen) = chosen else { return self.go(task_id, title, user_prompt, saved) };
-        match self.others.iter().find(|m| m.id == chosen) {
-            Some(model) => self.with(model).go(task_id, title, user_prompt, saved),
+        let (chosen, pick) = match &self.router {
+            Some(router) if chosen.as_deref() == Some(AUTO) => {
+                let files = work.map_or(vec![], |w| w.files);
+                let card = CardToRoute {
+                    title: title.into(),
+                    prompt: user_prompt.into(),
+                    checked: self.checks.is_some() && !files.is_empty(),
+                    files,
+                };
+                let before = saved.as_ref().ok().and_then(Option::as_ref);
+                match self.pick(task_id, router.as_ref(), &card, before) {
+                    Ok(pick) => (pick.choice.clone(), Some(pick)),
+                    Err(outcome) => return outcome,
+                }
+            }
+            _ => (chosen, None),
+        };
+        match self.model(&chosen) {
+            Some(with) => with.go(task_id, title, user_prompt, saved, pick),
             // Another might cost more, or be able to do more, than the one that was chosen.
             None => self.record_blocked(
                 task_id,
-                format!("the provider '{}' that was chosen for this card is not set up; choose another", plain(&chosen)),
+                format!(
+                    "the provider '{}' that was chosen for this card is not set up; choose another",
+                    plain(chosen.as_deref().unwrap_or_default())
+                ),
             ),
         }
+    }
+
+    /// The model for this card by the router, or the one it had `before`. `Err` is for a run
+    /// that has ended.
+    fn pick(
+        &self,
+        task_id: TaskId,
+        router: &dyn ModelRouter,
+        card: &CardToRoute,
+        before: Option<&Checkpoint>,
+    ) -> Result<Pick, PipelineOutcome> {
+        let picks = router.picks();
+        if let Some(pick) = before.and_then(|run| run.pick.clone()).filter(|p| picks.contains(&p.choice)) {
+            return Ok(pick);
+        }
+        let run = before.cloned().unwrap_or_else(|| Checkpoint::new(&card.prompt));
+        let failed = |why: &str| {
+            let reason = format!("no model could be picked for this card: {}; choose one yourself", plain(why));
+            Err(self.record_blocked(task_id, reason))
+        };
+        let mut replies = vec![];
+        loop {
+            let question = match router.route(card, &replies) {
+                Ok(Turn::Ask(question)) => question,
+                Ok(Turn::Pick(pick)) if picks.contains(&pick.choice) => {
+                    let why: String = plain(&pick.why).replace(['\n', '\t'], " ").chars().take(MAX_WHY_CHARS).collect();
+                    let name = pick.choice.as_deref().unwrap_or("the usual provider");
+                    if let Err(e) = self.kanban.note(task_id, self.agent_id.clone(), format!("picked {name}: {why}")) {
+                        eprintln!("[wyrtloom] the picked model could not be noted: {e}");
+                    }
+                    return Ok(Pick { why, ..pick });
+                }
+                Ok(Turn::Pick(_)) => return failed("the router picked one that it may not pick"),
+                Err(e) => return failed(&e.to_string()),
+            };
+            let Some(judge) = router.asks().and_then(|choice| self.model(&choice)) else {
+                return failed("the router has nobody to ask");
+            };
+            if replies.len() >= MAX_QUESTIONS {
+                return failed("the router asked too much");
+            }
+            self.unless_stopped(task_id, &run)?;
+            if let Err(e) = self.charge(task_id) {
+                return Err(self.record_blocked(task_id, e.to_string()));
+            }
+            replies.push(judge.generate(task_id, &question.messages, question.max_output_tokens, &question.schema));
+            self.unless_stopped(task_id, &run)?;
+        }
+    }
+
+    /// This pipeline with the model that `choice` names, if there is one.
+    fn model(&self, choice: &Option<String>) -> Option<Self> {
+        let Some(id) = choice else {
+            let usual = Model {
+                id: String::new(),
+                provider: self.provider.clone(),
+                profile: self.profile.clone(),
+                steps: self.steps,
+                order: self.order.clone(),
+            };
+            return Some(self.with(&usual));
+        };
+        self.others.iter().find(|m| m.id == *id).map(|m| self.with(m))
     }
 
     /// This pipeline with another model.
@@ -403,6 +491,7 @@ impl Pipeline {
             hub: self.hub.clone(),
             others: vec![],
             order: model.order.clone(),
+            router: None,
         }
     }
 
@@ -413,6 +502,7 @@ impl Pipeline {
         title: &str,
         user_prompt: &str,
         saved: Result<Option<Checkpoint>, KanbanError>,
+        pick: Option<Pick>,
     ) -> PipelineOutcome {
         let resuming = matches!(saved, Ok(Some(_)));
         // ── execute + verify, again if the human asks for a retry ─────────────
@@ -426,6 +516,7 @@ impl Pipeline {
                 return self.record_blocked(task_id, reason.into());
             }
         };
+        run.pick = pick;
         // A board that cannot delegate has no depth, and its agents are not told of it.
         let may_split = self.delegation.filter(|d| {
             matches!(self.kanban.depth(task_id), Ok(Some(depth)) if depth < d.limits.max_depth)

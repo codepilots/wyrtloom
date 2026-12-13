@@ -1,3 +1,4 @@
+use crate::model_router::Pick;
 use crate::check::Checked;
 use crate::escalation::HumanResponse;
 use crate::messages::{Answered, MessageStore};
@@ -316,6 +317,9 @@ pub struct Checkpoint {
     /// How often its finished work was sent back.
     #[serde(default)]
     pub sent_back: u32,
+    /// The model that a router picked, so that the card goes on with the same one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick: Option<Pick>,
 }
 
 /// Work that an agent says is done.
@@ -328,7 +332,7 @@ pub struct Finished {
 
 impl Checkpoint {
     pub fn new(prompt: &str) -> Self {
-        Self { turns: vec![Message::user(prompt)], reply: None, attempts: 0, finished: None, sent_back: 0 }
+        Self { turns: vec![Message::user(prompt)], reply: None, attempts: 0, finished: None, sent_back: 0, pick: None }
     }
 
     /// Extend the conversation with the model's blocked reply and the human's
@@ -673,6 +677,12 @@ pub trait KanbanBoard: Send + Sync {
     fn choose_provider(&self, id: TaskId, actor: ActorId, provider: Option<String>) -> Result<(), KanbanError> {
         let _ = (id, actor, provider);
         Err(KanbanError::Storage("this board cannot choose a provider".into()))
+    }
+
+    /// Add a line to the card's history that changes nothing else (v0.7.0).
+    fn note(&self, id: TaskId, actor: ActorId, text: String) -> Result<(), KanbanError> {
+        let _ = (id, actor, text);
+        Err(KanbanError::Storage("this board keeps no notes".into()))
     }
 
     /// Where messages are kept (v0.7.0). `None` if the board cannot, and then plugins

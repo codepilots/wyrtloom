@@ -137,6 +137,7 @@ fn rig(
             checks: None,
             hub: None,
             others: vec![],
+            router: None,
             order: std::sync::Arc::new([]),
         },
     }

@@ -65,6 +65,8 @@ wyrtloom-provider-claude    = { path = "../wyrtloom-provider-claude" }
 wyrtloom-provider-claude-plan = { path = "../wyrtloom-provider-claude-plan" }
 wyrtloom-provider-hermes    = { path = "../wyrtloom-provider-hermes" }
 wyrtloom-provider-nous      = { path = "../wyrtloom-provider-nous" }
+# Optional, as it needs Rust 1.96.1 and some forty more crates.
+wyrtloom-router-switchyard  = { path = "../wyrtloom-router-switchyard", optional = true }
 wyrtloom-workspace-files = { path = "../wyrtloom-workspace-files" }
 wyrtloom-workspace-git      = { path = "../wyrtloom-workspace-git" }
 wyrtloom-clock              = { path = "../wyrtloom-clock" }
@@ -90,6 +92,9 @@ serde_json.workspace  = true
 serde.workspace       = true
 url.workspace         = true
 toml.workspace        = true
+
+[features]
+switchyard = ["dep:wyrtloom-router-switchyard"]
 
 [dev-dependencies]
 tempfile = "3"

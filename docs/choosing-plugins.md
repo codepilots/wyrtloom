@@ -12,7 +12,7 @@ Each contract is of one kind. Look here first when you add one.
 |---|---|---|
 | **Pick one** | Several may be on. For each thing, one is chosen, and the choice is saved with that thing | Workspace (for each project), provider (for each card; a choice can also be an order of several) |
 | **Use all that fit** | Every plugin that fits does its part, and the answers are put together | Checks (for each language), listeners on the message bus |
-| **Only one exists** | Two would contradict each other, so a second one stops the start | Board, call log, message bus, sandbox |
+| **Only one exists** | Two would contradict each other, so a second one stops the start | Board, call log, message bus, sandbox, [model router](routing.md) |
 
 Not changed yet: notifications could each recognise their own addresses, and questions to people could go to all channels, where the first answer counts. Both would be useful
 once a second plugin for them exists.

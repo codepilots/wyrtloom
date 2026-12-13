@@ -28,6 +28,7 @@ contracts and their floor versions (from `CoreContractVersions::v0_1()`):
 | `wyrtloom.sandbox`     | `sandbox::SandboxRuntime`                | 0.1.0 | in-tree `plugin-sandbox-wasmtime` |
 | `wyrtloom.escalation`  | `escalation::HumanEscalation`            | 0.1.0 | in-tree `plugin-escalation-cli` |
 | `wyrtloom.bus`         | `bus::MessageBus`                        | 1.0.0 | in-tree `plugin-bus-tokio` |
+| `wyrtloom.model_router` | `model_router::ModelRouter`             | 0.1.0 | `wyrtloom-router-switchyard` |
 | `wyrtloom.listener`    | `listener::Listener`                     | 0.1.0 | `wyrtloom-clock` (smallest), `wyrtloom-secret-scan` |
 
 The trait you implement defines your whole public surface. For example a storage

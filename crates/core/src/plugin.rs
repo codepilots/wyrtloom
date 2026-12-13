@@ -127,6 +127,7 @@ impl CoreContractVersions {
         m.insert("wyrtloom.workspace".into(),   SemVer::new(0, 2, 0));
         m.insert("wyrtloom.check".into(),       SemVer::new(0, 1, 0));
         m.insert("wyrtloom.listener".into(),    SemVer::new(0, 1, 0));
+        m.insert("wyrtloom.model_router".into(), SemVer::new(0, 1, 0));
         Self(m)
     }
 

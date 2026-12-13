@@ -54,6 +54,7 @@ The contract ids and their v0.1 floor versions come from
 | `wyrtloom.client_auth` | `0.1.0` |
 | `wyrtloom.frontend` | `0.1.0` |
 | `wyrtloom.workspace` | `0.2.0` |
+| `wyrtloom.model_router` | `0.1.0`, see [routing.md](routing.md) |
 
 ---
 
@@ -64,7 +65,7 @@ The contract ids and their v0.1 floor versions come from
   results; `0.4.0` questions and answers; `0.5.0` delegation and waiting runs;
   `0.6.0` project files and locks, stopping a running card,
   and continuing one whose run has ended; `0.7.0` messages, plugins' answers, follow-up
-  cards, and a provider for each card).
+  cards, a provider for each card, and notes in the history).
 - **Source:** `kanban.rs`
 - **Implemented by:** `plugin-kanban-sqlite`
 

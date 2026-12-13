@@ -19,7 +19,15 @@ if [ -e "$home/kanban.db.worker.lock" ] && ! flock -n "$home/kanban.db.worker.lo
 fi
 command -v cargo >/dev/null || { echo "cargo is not on PATH" >&2; exit 1; }
 
-(cd "$repo" && cargo build --release --locked)
+# The plugin that picks models needs a newer Rust than the rest.
+features=
+rust=$(cd "$repo" && rustc --version | cut -d' ' -f2)
+if [ "$(printf '%s\n' 1.96.1 "$rust" | sort -V | head -n 1)" = 1.96.1 ]; then
+    features="--features switchyard"
+else
+    echo "Leaving out wyrtloom-router-switchyard: it needs Rust 1.96.1, and this is $rust."
+fi
+(cd "$repo" && cargo build --release --locked $features)
 (cd "$repo/../wyrtloom-dashboard-api" && cargo build --release --locked)
 
 # Keys, password hashes and prompts are kept here.
