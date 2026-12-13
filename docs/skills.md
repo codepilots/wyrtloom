@@ -1,6 +1,14 @@
 # Skills
 
-**Status: plan, revised with the user's decisions (2026-12-13). Nothing here is built.**
+**Status: step 1 of 8 is built (2026-12-13), the rest is a plan.** You can take in or write skills, accept them, go back to an earlier version, and choose them on a card by hand.
+
+What step 1 does differently, or leaves for later:
+
+- **Every version comes to a person.** There is no checker yet, so *Ask me* is the only way and not yet a setting.
+- A chosen skill that cannot be used, or is too long for the model, **blocks the card** and says why. Going on without would hide that your choice was ignored.
+- At most three skills for a card by hand. The limit is an eighth of what the model takes in, and at most 6,000 tokens.
+- Not there yet: searching within the texts, *pinned* and *archived*. They come with the steps that need them.
+- A card shows which needs a skill has, but not *works* or *cannot work yet*: a text search is too rough to promise that.
 
 A skill is a folder with a `SKILL.md` in the [Agent Skills format](https://agentskills.io/specification): a name, a description that says when to use it, instructions,
 and perhaps scripts and reference files. This plan lets Wyrtloom collect skills, give a card the ones that fit, let agents search them, and improve them from how cards went.

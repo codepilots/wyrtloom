@@ -157,6 +157,7 @@ fn serve(
             name: AUTO.into(),
             model: format!("picks {} for each card{asked}", names.join(" or ")),
             runs_commands: false,
+            own_skills: false,
         }
     });
     if let Some(picked) = &picked {
@@ -212,6 +213,7 @@ fn serve(
         board: plugins.kanban.clone(),
         calls: Arc::new(ReadOnlyLog::new(plugins.logger.clone())),
         workspace: plugins.workspace.clone(),
+        skills: plugins.skills.clone(),
         config_path: wiring.config_path,
     };
     for note in plugins::notes(cfg)? {
@@ -232,6 +234,7 @@ fn serve(
             provider: usual.provider.clone(),
             others: others.to_vec(),
             router: plugins.model_router.clone(),
+            skills: plugins.skills.clone(),
             order: usual.order.clone(),
             hub: hub.clone(),
             logger: plugins.logger.clone(),
@@ -343,6 +346,7 @@ fn demo(plugins: Plugins) -> anyhow::Result<()> {
         checks: None,
         hub: None,
         router: None,
+        skills: None,
         others: vec![],
         order: Arc::new([]),
     };

@@ -77,6 +77,7 @@ wyrtloom-notify-webhook     = { path = "../wyrtloom-notify-webhook" }
 wyrtloom-protected-paths    = { path = "../wyrtloom-protected-paths" }
 wyrtloom-recheck-merged     = { path = "../wyrtloom-recheck-merged" }
 wyrtloom-review-tests       = { path = "../wyrtloom-review-tests" }
+wyrtloom-skills             = { path = "../wyrtloom-skills" }
 wyrtloom-secret-scan        = { path = "../wyrtloom-secret-scan" }
 wyrtloom-stall-watch        = { path = "../wyrtloom-stall-watch" }
 plugin-sandbox-wasmtime     = { path = "crates/plugin-sandbox-wasmtime" }

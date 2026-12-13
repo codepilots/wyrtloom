@@ -143,6 +143,11 @@ pub trait LlmProvider: Send + Sync {
     fn offer(&self) -> Result<Vec<ModelDescriptor>, ProviderError> {
         Ok(self.models())
     }
+
+    /// Whether this is an agent that brings skills of its own. It is then given none.
+    fn has_own_skills(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

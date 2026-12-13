@@ -2,6 +2,15 @@
 
 ---
 
+## Skills for cards (2026-12-13)
+
+- **Cards can be given skills,** which are advice for agents in the Agent Skills format. You accept each one first, and the card's history says which version it got. Design and next steps: `docs/skills.md`.
+- **New plugin `wyrtloom-skills`,** behind the new contract `wyrtloom.skill_store`. It is off until you turn it on in Settings.
+- `KanbanBoard::choose_skills`, `Task::skills`, `Checkpoint::skills`, `CoreHandles::skills` and `ProviderInfo::own_skills`. `LlmProvider::has_own_skills` is for agents such as Hermes, which are given none.
+- **Building now needs `../wyrtloom-skills`** beside this repo.
+
+---
+
 ## A plugin can pick the model (2026-12-13)
 
 - **Cards can choose `auto`.** A plugin then picks one of the models you set up and says why. New contract `wyrtloom.model_router`, described in `docs/routing.md`.

@@ -220,6 +220,19 @@ capabilities = [{ kind = "file_write", target = "./workspace-files" }]
 [plugin.settings]
 # folders = ["/home/you/notes"]
 
+# Keeps skills: advice for agents that can be given to cards. For each folder to take skills
+# from it also needs file_read here, and [security] must allow it; the Settings page does
+# both. See docs/skills.md.
+[[plugin]]
+enabled      = false
+name         = "wyrtloom-skills"
+version      = "0.1.0"
+class        = "unsafe"
+implements   = [{ contract = "wyrtloom.skill_store", version = "0.1.0" }]
+capabilities = [{ kind = "file_write", target = "./skills" }]
+[plugin.settings]
+# folders = ["/home/you/.agents/skills"]
+
 [[plugin]]
 name         = "plugin-logger-sqlite"
 version      = "0.1.0"

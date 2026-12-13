@@ -126,6 +126,8 @@ impl SqliteKanbanBoard {
             // The last conversation. Moves clear `checkpoint`, but not this.
             ("kept", "TEXT"),
             ("provider", "TEXT"),
+            // A JSON list of names. Null if nobody has chosen.
+            ("skills", "TEXT"),
         ] {
             let exists: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name = ?1)",
@@ -601,12 +603,27 @@ impl KanbanBoard for SqliteKanbanBoard {
             if task.provider == provider {
                 return Ok(());
             }
-            // A claimed card is about to run.
-            if task.state == TaskState::Running || (task.state == TaskState::Ready && task.actor.is_some()) {
-                return Err(KanbanError::InvalidAnswer("the card is running"));
-            }
+            rests(&task)?;
             exec(conn, "UPDATE tasks SET provider = ?1 WHERE id = ?2", params![provider, id.to_string()])?;
             let note = format!("to be run by {}", provider.as_deref().unwrap_or("the usual provider"));
+            record(conn, id, &task.state, &task.state, actor, Some(note))
+        })
+    }
+
+    fn choose_skills(&self, id: TaskId, actor: ActorId, skills: Option<Vec<String>>) -> Result<(), KanbanError> {
+        self.in_transaction(|conn| {
+            let task = get_inner(conn, id)?;
+            if task.skills == skills {
+                return Ok(());
+            }
+            rests(&task)?;
+            let json = skills.as_ref().map(to_json).transpose()?;
+            exec(conn, "UPDATE tasks SET skills = ?1 WHERE id = ?2", params![json, id.to_string()])?;
+            let note = match &skills {
+                None => "skills left open".to_string(),
+                Some(names) if names.is_empty() => "to be run without skills".into(),
+                Some(names) => format!("to be given the skill{} {}", if names.len() == 1 { "" } else { "s" }, names.join(", ")),
+            };
             record(conn, id, &task.state, &task.state, actor, Some(note))
         })
     }
@@ -1006,6 +1023,12 @@ fn split(
     let mut children = vec![];
     for part in &plan.parts {
         let child = insert_part(conn, id, part)?;
+        // Not for cards from plugins, which may judge this one's work.
+        exec(
+            conn,
+            "UPDATE tasks SET skills = (SELECT skills FROM tasks WHERE id = ?1) WHERE id = ?2",
+            params![id.to_string(), child.to_string()],
+        )?;
         let reason = format!("part of card {id}");
         request_run_inner(conn, child, actor.clone(), Some(part.prompt.clone()), &reason)?;
         // After the request, which would take it for a starting card.
@@ -1035,6 +1058,14 @@ fn split(
     let note = format!("split into {n} card{}", if n == 1 { "" } else { "s" });
     record(conn, id, from, &TaskState::Blocked, actor, Some(note))?;
     Ok(children)
+}
+
+/// An error if the card runs, or is about to because it is claimed.
+fn rests(task: &Task) -> Result<(), KanbanError> {
+    if task.state == TaskState::Running || (task.state == TaskState::Ready && task.actor.is_some()) {
+        return Err(KanbanError::InvalidAnswer("the card is running"));
+    }
+    Ok(())
 }
 
 /// A new card in `Backlog` below card `parent`, with the same provider unless the part
@@ -1456,6 +1487,12 @@ fn get_inner(conn: &Connection, id: TaskId) -> Result<Task, KanbanError> {
         provider: conn
             .query_row("SELECT provider FROM tasks WHERE id = ?1", [id.to_string()], |r| r.get(0))
             .map_err(|e| KanbanError::Storage(format!("provider (code {})", sqlite_code(&e))))?,
+        skills: conn
+            .query_row("SELECT skills FROM tasks WHERE id = ?1", [id.to_string()], |r| r.get::<_, Option<String>>(0))
+            .map_err(|e| KanbanError::Storage(format!("skills (code {})", sqlite_code(&e))))?
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(|_| KanbanError::Storage("integrity error: malformed skills".into()))?,
         holds_files: work_files && is_locked(conn, id)?,
         // It says nothing about a card that has ended its run since.
         stopping: running
@@ -2594,6 +2631,30 @@ mod tests {
         assert!(follow(&b, "k4", id, &["src/a"], &Limits { max_depth: 1, ..LIMITS }).is_err());
         assert_eq!(b.list(&TaskQuery::default()).unwrap().len(), 2);
         assert_eq!(b.get(cause).unwrap().state, TaskState::Backlog, "its cause waits for nothing");
+    }
+
+    #[test]
+    fn skills_are_chosen_while_a_card_rests_and_go_to_its_parts_only() {
+        let b = board();
+        let id = b.create(new_task("t")).unwrap();
+        let choose = |names: Option<&[&str]>| b.choose_skills(id, "human:a".into(), names.map(list));
+        assert_eq!(b.get(id).unwrap().skills, None);
+        for names in [Some(&[][..]), None, Some(&["a", "b"][..])] {
+            choose(names).unwrap();
+            assert_eq!(b.get(id).unwrap().skills, names.map(list));
+        }
+        choose(Some(&["a", "b"])).unwrap();
+        assert_eq!(b.get(id).unwrap().history.len(), 3, "the same choice is no change");
+        let judge = follow(&b, "k", id, &[], &LIMITS).unwrap();
+        assert_eq!(b.get(judge).unwrap().skills, None);
+        for to in [TaskState::Todo, TaskState::Ready, TaskState::Running] {
+            b.transition(id, to, "w".into(), None).unwrap();
+        }
+        assert!(choose(None).is_err());
+        let part = Part { title: "P".into(), prompt: "p".into(), files: vec![], reads: vec![], provider: None };
+        let plan = Plan { parts: vec![part], limits: LIMITS };
+        let parts = b.delegate(id, "w".into(), plan, Checkpoint::new("p")).unwrap();
+        assert_eq!(b.get(parts[0]).unwrap().skills, Some(list(&["a", "b"])));
     }
 
     #[test]

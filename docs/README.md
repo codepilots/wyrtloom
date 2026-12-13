@@ -79,6 +79,7 @@ Per the one-repo-per-implementation rule, each plugin and the dashboard document
 | Cards for failing tests | `wyrtloom-fix-tests` | in the folder beside this one, not published yet |
 | Notifications | `wyrtloom-notify-webhook` | in the folder beside this one, not published yet |
 | Model picker | `wyrtloom-router-switchyard` | [routing.md](routing.md) and its README; not published yet |
+| Skills | `wyrtloom-skills` | [skills.md](skills.md) and its README; not published yet |
 | Journal | `wyrtloom-journal` | in the folder beside this one, not published yet |
 
 In-tree v0.1 plugins (Ollama provider, SQLite kanban/logger, wasmtime sandbox, tokio bus, CLI

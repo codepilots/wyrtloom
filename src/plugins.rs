@@ -33,6 +33,7 @@ use wyrtloom_core::provider::LlmProvider;
 use wyrtloom_core::router::{Keeper, Router};
 use wyrtloom_core::sandbox::SandboxRuntime;
 use wyrtloom_core::security::{SecurityModule, SecurityPolicy};
+use wyrtloom_core::skills::SkillStore;
 use wyrtloom_core::settings::{ModelsOffered, Settings as Described, Values};
 use wyrtloom_core::storage::validate_db_path;
 use wyrtloom_core::types::SemVer;
@@ -109,6 +110,8 @@ pub struct Plugins {
     pub bus: Option<Arc<dyn MessageBus>>,
     /// Picks a model for cards that leave it to the host, if one is enabled.
     pub model_router: Option<Arc<dyn ModelRouter>>,
+    /// Present when serving with the plugin enabled.
+    pub skills: Option<Arc<dyn SkillStore>>,
     /// Present when serving with a frontend enabled.
     pub frontend: Option<Arc<dyn Frontend>>,
     /// Held while serving: one worker per board, and one writer of the frontend's
@@ -144,6 +147,7 @@ enum Construct {
     /// Starting it opens nothing.
     #[cfg_attr(not(feature = "switchyard"), allow(dead_code))]
     ModelRouter(fn(&Values) -> Result<Arc<dyn ModelRouter>>),
+    SkillStore(fn(&Values) -> Result<Arc<dyn SkillStore>>),
 }
 
 impl Construct {
@@ -160,6 +164,7 @@ impl Construct {
             Construct::Listener(_) => "wyrtloom.listener",
             Construct::Bus(_) => "wyrtloom.bus",
             Construct::ModelRouter(_) => "wyrtloom.model_router",
+            Construct::SkillStore(_) => "wyrtloom.skill_store",
         }
     }
 
@@ -361,6 +366,22 @@ static CATALOG: &[Builtin] = &[
         },
         messages: Messages::default,
         construct: Construct::Workspace(|values| Ok(Arc::new(FilesWorkspace::new(values).map_err(|e| anyhow!(e))?))),
+    },
+    Builtin {
+        name: "wyrtloom-skills",
+        version: (0, 1, 0),
+        class: PluginClass::Unsafe,
+        settings: wyrtloom_skills::settings,
+        needs: |_, settings| {
+            let values = serde_json::to_value(settings)?;
+            let places = wyrtloom_skills::places(values.as_object().unwrap_or(&Values::new()));
+            let (folders, store) = places.map_err(|e| anyhow!(e))?;
+            let mut needs = vec![writes_beside(&format!("{store}/x"))?];
+            needs.extend(folders.into_iter().map(Capability::FileRead));
+            Ok(needs)
+        },
+        messages: Messages::default,
+        construct: Construct::SkillStore(|values| Ok(Arc::new(wyrtloom_skills::Skills::open(values).map_err(|e| anyhow!(e))?))),
     },
     Builtin {
         name: "wyrtloom-check-python",
@@ -761,6 +782,7 @@ fn open_providers(selected: &Selected, wiring: &Wiring) -> Result<Vec<Provider>>
             name: wiring.provider.name.clone(),
             model: wiring.provider.model.clone(),
             runs_commands: builtin.runs_commands(wiring),
+            own_skills: provider.has_own_skills(),
         },
         section: wiring.provider.clone(),
         provider,
@@ -788,6 +810,7 @@ fn open_providers(selected: &Selected, wiring: &Wiring) -> Result<Vec<Provider>>
                 name: section.name.clone(),
                 model: section.model.clone(),
                 runs_commands: builtin.runs_commands(wiring),
+                own_skills: provider.has_own_skills(),
             },
             section,
             provider,
@@ -835,6 +858,7 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
     let kanban = start(kanban, wiring)?;
     let mut members = vec![];
     let mut bus = None;
+    let mut skills: Option<Arc<dyn SkillStore>> = None;
     for (builtin, entry) in selected.iter().filter(|_| serving) {
         let failed = || format!("plugin '{}' failed to start", builtin.name);
         match &builtin.construct {
@@ -850,6 +874,7 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
                 })
             }
             Construct::Bus(open) => bus = Some(open(kanban.clone()).with_context(failed)?),
+            Construct::SkillStore(open) => skills = Some(open(&plugin_values(entry)?).with_context(failed)?),
             _ => {}
         }
     }
@@ -857,6 +882,7 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
         lock,
         members,
         bus,
+        skills,
         model_router: model_router(&selected, wiring)?,
         providers,
         kanban,
@@ -1471,6 +1497,29 @@ mod tests {
         let router = workspace(&cfg, &in_memory(&cfg)).unwrap().unwrap();
         assert_eq!((router.projects(), router.all_off().len()), (vec!["notes".to_string(), "code".into()], 1));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn skills_are_only_read_where_the_entry_says() {
+        let dir = std::env::temp_dir().join(format!("wyrtloom-skills-{}", uuid::Uuid::new_v4()));
+        let at = dir.to_str().unwrap();
+        let on = SHIPPED
+            .replace("enabled      = false\nname         = \"wyrtloom-skills\"", "name         = \"wyrtloom-skills\"")
+            .replace("# folders = [\"/home/you/.agents/skills\"]", &format!("folders = [\"{at}/from\"]\nstore = \"{at}/store\""))
+            .replace("file_write_prefixes = [\".\"]", &format!("file_write_prefixes = [\".\", \"{at}\"]"));
+        let wiring = in_memory;
+        let cfg = config(&on);
+        assert_refused(&cfg, &wiring(&cfg), &format!("FileRead(\"{at}/from\")"));
+        let on = on.replace(
+            "{ kind = \"file_write\", target = \"./skills\" }",
+            &format!("{{ kind = \"file_write\", target = \"{at}/store\" }}, {{ kind = \"file_read\", target = \"{at}/from\" }}"),
+        );
+        // The entry may say it, but a person has to have allowed it as well.
+        let cfg = config(&on);
+        assert_refused(&cfg, &wiring(&cfg), "wyrtloom-skills");
+        let cfg = config(&on.replace("file_read_prefixes  = []", &format!("file_read_prefixes  = [\"{at}/from\"]")));
+        verify(&cfg, &wiring(&cfg)).map(|_| ()).unwrap();
+        assert!(!dir.exists(), "checking makes no files");
     }
 
     #[test]

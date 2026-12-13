@@ -20,6 +20,7 @@ use wyrtloom_core::provider::{
     ModelDescriptor, ProviderError, Usage,
 };
 use wyrtloom_core::order::Place;
+use wyrtloom_core::skills::{Contents, FoundSkill, Loaded, SkillChange, SkillDetail, SkillError, SkillInfo, SkillStore, UsedSkill};
 use wyrtloom_core::types::{ActorId, Money, TaskId, Timestamp};
 use wyrtloom_core::worker::Worker;
 
@@ -138,6 +139,7 @@ fn rig(
             hub: None,
             others: vec![],
             router: None,
+            skills: None,
             order: std::sync::Arc::new([]),
         },
     }
@@ -672,4 +674,129 @@ fn a_limit_stops_calls_whose_cost_is_not_known() {
     let PipelineOutcome::Blocked { reason, .. } = r.pipeline.run("t", "p") else { panic!() };
     assert!(reason.contains("cannot be kept"), "{reason}");
     assert_eq!(asked(&a), 1);
+}
+
+/// One skill, whose version in use can be changed.
+#[derive(Default)]
+struct OneSkill {
+    current: Mutex<String>,
+    gone: Mutex<Vec<String>>,
+    text: String,
+}
+
+impl SkillStore for OneSkill {
+    fn load(&self, name: &str, version: Option<&str>, _: Option<&str>) -> Result<Loaded, SkillError> {
+        if name != "tidy" {
+            return Err(SkillError::NotFound);
+        }
+        let checksum = version.map_or_else(|| self.current.lock().unwrap().clone(), Into::into);
+        if self.gone.lock().unwrap().contains(&checksum) {
+            return Err(SkillError::Refused("it was refused".into()));
+        }
+        let instructions = format!("{}Advice {checksum}.", self.text);
+        Ok(Loaded { used: UsedSkill { name: name.into(), checksum }, instructions, files: vec![] })
+    }
+    fn list(&self) -> Result<Vec<SkillInfo>, SkillError> { unimplemented!() }
+    fn get(&self, _: &str) -> Result<SkillDetail, SkillError> { unimplemented!() }
+    fn contents(&self, _: &str, _: &str) -> Result<Contents, SkillError> { unimplemented!() }
+    fn look(&self) -> Result<Vec<FoundSkill>, SkillError> { unimplemented!() }
+    fn take_in(&self, _: &str, _: ActorId) -> Result<UsedSkill, SkillError> { unimplemented!() }
+    fn write(&self, _: &str, _: ActorId) -> Result<UsedSkill, SkillError> { unimplemented!() }
+    fn accept(&self, _: &str, _: &str, _: ActorId, _: bool) -> Result<(), SkillError> { unimplemented!() }
+    fn refuse(&self, _: &str, _: &str, _: ActorId) -> Result<(), SkillError> { unimplemented!() }
+    fn change(&self, _: &str, _: &SkillChange, _: ActorId) -> Result<(), SkillError> { unimplemented!() }
+}
+
+/// A worker whose host keeps `store`, and a card that chose `names`.
+fn with_skill(store: Arc<OneSkill>, names: &[&str], replies: &[&'static str]) -> (Worker, Arc<dyn KanbanBoard>, Arc<ScriptedProvider>, TaskId) {
+    let (mut w, board, provider) = saving_worker(replies);
+    w.pipeline.skills = Some(store);
+    let id = new_task(&board, "t");
+    board.choose_skills(id, "human:a".into(), Some(names.iter().map(|n| n.to_string()).collect())).unwrap();
+    board.request_run(id, "human:a".into(), None).unwrap();
+    (w, board, provider, id)
+}
+
+fn notes(board: &Arc<dyn KanbanBoard>, id: TaskId) -> String {
+    board.get(id).unwrap().history.iter().filter_map(|h| h.reason.clone()).collect::<Vec<_>>().join("; ")
+}
+
+#[test]
+fn a_card_gets_its_skill_and_keeps_the_version_when_it_goes_on() {
+    let store = Arc::new(OneSkill { current: Mutex::new("aaaaaaaaaa".into()), ..Default::default() });
+    let (w, board, provider, id) = with_skill(store.clone(), &["tidy"], &[BLOCKED, BLOCKED, DONE]);
+    run_all(&w);
+    *store.current.lock().unwrap() = "bbbbbbbbbb".into();
+    answer(&board, id, HumanResponse::FreeText("go on".into())).unwrap();
+    run_all(&w);
+    // Taken back while the card waits: it goes on without, and not with another version.
+    store.gone.lock().unwrap().push("aaaaaaaaaa".into());
+    answer(&board, id, HumanResponse::FreeText("go on".into())).unwrap();
+    run_all(&w);
+    let seen = provider.seen.lock().unwrap();
+    let system: Vec<_> = seen.iter().map(|m| m[0].content.contains("Advice aaaaaaaaaa.")).collect();
+    assert_eq!(system, [true, true, false]);
+    assert!(!seen[2][0].content.contains("Advice"));
+    let notes = notes(&board, id);
+    assert_eq!(notes.matches("with the skill tidy (aaaaaaaa)").count(), 1, "{notes}");
+    assert!(notes.contains("goes on without the skill tidy: it was refused"), "{notes}");
+    assert_eq!(board.get(id).unwrap().state, TaskState::Done);
+}
+
+#[test]
+fn a_card_whose_skill_cannot_be_used_asks_no_model() {
+    let long = Arc::new(OneSkill { text: "word ".repeat(6000), ..Default::default() });
+    for (store, name, why) in [(Arc::default(), "other", "no such skill"), (long, "tidy", "too long for this model")] {
+        let (w, board, provider, id) = with_skill(store, &[name], &[DONE]);
+        run_all(&w);
+        assert_eq!(provider.seen.lock().unwrap().len(), 0);
+        let card = board.get(id).unwrap();
+        assert_eq!(card.state, TaskState::Blocked);
+        assert!(card.block_reason.unwrap().reason.contains(why));
+    }
+}
+
+/// An agent that brings its own skills.
+struct Own(Arc<ScriptedProvider>);
+
+impl LlmProvider for Own {
+    fn generate(&self, req: GenerationRequest) -> Result<GenerationResponse, ProviderError> {
+        self.0.generate(req)
+    }
+    fn models(&self) -> Vec<ModelDescriptor> {
+        vec![]
+    }
+    fn has_own_skills(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn an_agent_with_skills_of_its_own_gets_none() {
+    let (mut w, board, provider, id) = with_skill(Arc::default(), &["tidy"], &[DONE]);
+    w.pipeline.provider = Arc::new(Own(provider.clone()));
+    run_all(&w);
+    assert!(!provider.seen.lock().unwrap()[0][0].content.contains("Advice"));
+    assert!(notes(&board, id).contains("without the chosen skills"));
+    assert_eq!(board.get(id).unwrap().state, TaskState::Done);
+}
+
+#[test]
+fn an_unusable_skill_does_not_cost_a_card_its_conversation() {
+    let store = Arc::new(OneSkill { current: Mutex::new("aaaaaaaaaa".into()), ..Default::default() });
+    let (w, board, provider, id) = with_skill(store, &[], &[BLOCKED, DONE]);
+    run_all(&w);
+    let choose = |name: &str| board.choose_skills(id, "human:a".into(), Some(vec![name.into()])).unwrap();
+    choose("other");
+    answer(&board, id, HumanResponse::FreeText("use blue".into())).unwrap();
+    run_all(&w);
+    assert_eq!((provider.seen.lock().unwrap().len(), board.get(id).unwrap().state), (1, TaskState::Blocked));
+    choose("tidy");
+    assert!(board.get(id).unwrap().can_continue);
+    board.continue_run(id, "human:a".into(), None).unwrap();
+    run_all(&w);
+    let seen = provider.seen.lock().unwrap();
+    assert!(seen[1][0].content.contains("Advice aaaaaaaaaa."));
+    assert!(seen[1].iter().any(|m| m.content.contains("use blue")), "{:?}", transcript(&seen[1]));
+    assert_eq!(board.get(id).unwrap().state, TaskState::Done);
 }

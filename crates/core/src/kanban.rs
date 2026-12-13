@@ -1,4 +1,5 @@
 use crate::model_router::Pick;
+use crate::skills::UsedSkill;
 use crate::check::Checked;
 use crate::escalation::HumanResponse;
 use crate::messages::{Answered, MessageStore};
@@ -96,6 +97,9 @@ pub struct Task {
     /// Which of the host's providers runs it. `None` for the usual one.
     #[serde(default)]
     pub provider: Option<String>,
+    /// The skills chosen for it. See [`KanbanBoard::choose_skills`].
+    #[serde(default)]
+    pub skills: Option<Vec<String>>,
 }
 
 /// Files of a project that a card works on. See `docs/git-and-locks.md`.
@@ -320,6 +324,9 @@ pub struct Checkpoint {
     /// The model that a router picked, so that the card goes on with the same one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pick: Option<Pick>,
+    /// The skills it was given, so that the card goes on with the same versions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<UsedSkill>,
 }
 
 /// Work that an agent says is done.
@@ -332,7 +339,7 @@ pub struct Finished {
 
 impl Checkpoint {
     pub fn new(prompt: &str) -> Self {
-        Self { turns: vec![Message::user(prompt)], reply: None, attempts: 0, finished: None, sent_back: 0, pick: None }
+        Self { turns: vec![Message::user(prompt)], reply: None, attempts: 0, finished: None, sent_back: 0, pick: None, skills: vec![] }
     }
 
     /// Extend the conversation with the model's blocked reply and the human's
@@ -677,6 +684,14 @@ pub trait KanbanBoard: Send + Sync {
     fn choose_provider(&self, id: TaskId, actor: ActorId, provider: Option<String>) -> Result<(), KanbanError> {
         let _ = (id, actor, provider);
         Err(KanbanError::Storage("this board cannot choose a provider".into()))
+    }
+
+    /// Have the card's agent be given these skills, by name, from its next run on (v0.7.0).
+    /// `Some` of none: none. `None`: nobody has chosen. The parts of a split get the same.
+    /// Not while it runs. Whoever calls this checks the names.
+    fn choose_skills(&self, id: TaskId, actor: ActorId, skills: Option<Vec<String>>) -> Result<(), KanbanError> {
+        let _ = (id, actor, skills);
+        Err(KanbanError::Storage("this board cannot choose skills".into()))
     }
 
     /// Add a line to the card's history that changes nothing else (v0.7.0).

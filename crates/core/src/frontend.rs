@@ -9,6 +9,7 @@ use crate::kanban::KanbanBoard;
 use crate::logger::{CallLog, CallLogger, LogError};
 use crate::report::Recorder;
 use crate::settings::SettingsStore;
+use crate::skills::SkillStore;
 use crate::types::TaskId;
 use crate::router::Router;
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,9 @@ pub struct ProviderInfo {
     pub model: String,
     /// Whether it is an agent that can run commands on the host's computer.
     pub runs_commands: bool,
+    /// Whether it is an agent with skills of its own, which is given none.
+    #[serde(default)]
+    pub own_skills: bool,
 }
 
 /// What the host lends to a frontend.
@@ -66,6 +70,8 @@ pub struct CoreHandles {
     pub recorder: Option<Arc<Recorder>>,
     /// For showing and changing settings. `None` if the host has none to offer.
     pub settings: Option<Arc<dyn SettingsStore>>,
+    /// For looking after skills. `None` if the host keeps none.
+    pub skills: Option<Arc<dyn SkillStore>>,
     /// The providers a card may run with. The first is the usual one.
     pub providers: Vec<ProviderInfo>,
     /// The `wyrtloom.toml` the host was started with.

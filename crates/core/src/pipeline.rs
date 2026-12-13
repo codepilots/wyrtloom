@@ -28,9 +28,10 @@ use crate::model_router::{CardToRoute, ModelRouter, Pick, Turn, AUTO, MAX_QUESTI
 use crate::logger::{CallLog, CallLogger, CallOutcome, MAX_OUTPUT_BYTES};
 use crate::order::Place;
 use crate::profile::TaskProfile;
+use crate::skills::{self, Loaded, SkillError, SkillStore};
 use crate::provider::{GenerationRequest, LlmProvider, Message, MessageRole, ProviderError};
 use crate::types::{ActorId, TaskId, Timestamp};
-use crate::steps::{tools_prompt, tools_schema, Checking, Desk, StepLimits, Steps, ToolCall, FILES_PROMPT};
+use crate::steps::{tools_prompt, tools_schema, Checking, Desk, StepLimits, Steps, ToolCall, FILES_PROMPT, MAX_SKILL_TOKENS};
 use crate::workspace::{self, Branch, FileChange, Workspace, WorkspaceError};
 
 /// Most LLM attempts one run may make, however often the human asks for a retry.
@@ -61,6 +62,8 @@ pub struct Pipeline {
     pub order: Arc<[Place]>,
     /// Picks one of `others` or the usual model for cards that choose [`AUTO`].
     pub router: Option<Arc<dyn ModelRouter>>,
+    /// Where the skills are that a card chooses. `None`: there are none.
+    pub skills: Option<Arc<dyn SkillStore>>,
 }
 
 /// A way to run a card's agent, which a card names by `id`.
@@ -492,6 +495,7 @@ impl Pipeline {
             others: vec![],
             order: model.order.clone(),
             router: None,
+            skills: self.skills.clone(),
         }
     }
 
@@ -517,6 +521,10 @@ impl Pipeline {
             }
         };
         run.pick = pick;
+        let skills = match self.skills_for(task_id, &mut run) {
+            Ok(skills) => skills,
+            Err(why) => return self.record_blocked(task_id, why),
+        };
         // A board that cannot delegate has no depth, and its agents are not told of it.
         let may_split = self.delegation.filter(|d| {
             matches!(self.kanban.depth(task_id), Ok(Some(depth)) if depth < d.limits.max_depth)
@@ -536,6 +544,9 @@ impl Pipeline {
             if desk.is_some() {
                 system_prompt.push_str(PART_FILES_PROMPT);
             }
+        }
+        if !skills.is_empty() {
+            system_prompt.push_str(&skills::prompt(&skills));
         }
         // A card has judged its finished work, so the agent is only needed if that says so.
         if let (Some(finished), Some(desk)) = (run.finished.take(), &desk) {
@@ -666,6 +677,64 @@ impl Pipeline {
             }
             eprintln!("[wyrtloom] task {} retry ({}/{})", task_id, run.attempts + 1, MAX_ATTEMPTS);
         }
+    }
+
+    /// The skills for this run, which are noted in the card's history. A card that goes on
+    /// keeps the versions it had, unless others were chosen since.
+    fn skills_for(&self, task_id: TaskId, run: &mut Checkpoint) -> Result<Vec<Loaded>, String> {
+        let before = std::mem::take(&mut run.skills);
+        let card = self.kanban.get(task_id).map_err(|e| e.to_string())?;
+        let chosen = card.skills.unwrap_or_default();
+        if chosen.is_empty() {
+            return Ok(vec![]);
+        }
+        let note = |text: String| {
+            if let Err(e) = self.kanban.note(task_id, self.agent_id.clone(), text) {
+                eprintln!("[wyrtloom] the skills could not be noted: {e}");
+            }
+        };
+        if self.provider.has_own_skills() {
+            note("without the chosen skills, as this agent has skills of its own".into());
+            return Ok(vec![]);
+        }
+        let project = card.work.map(|w| w.project);
+        let (mut loaded, mut used) = (vec![], vec![]);
+        for name in &chosen {
+            let had = before.iter().find(|s| s.name == *name);
+            let found = match &self.skills {
+                Some(store) => store.load(name, had.map(|s| s.checksum.as_str()), project.as_deref()),
+                None => Err(SkillError::Refused("this host keeps no skills".into())),
+            };
+            match (found, had) {
+                (Ok(skill), _) => {
+                    used.push(skill.used.clone());
+                    loaded.push(skill);
+                }
+                // The card has begun, and the version was taken back since. It stays noted, so
+                // that the card does not change to another version by itself.
+                (Err(e), Some(had)) => {
+                    note(format!("goes on without the skill {}: {e}", plain(name)));
+                    used.push(had.clone());
+                }
+                (Err(e), None) => return Err(format!("the skill '{}' that was chosen for this card cannot be used: {e}", plain(name))),
+            }
+        }
+        let size: u32 = loaded.iter().map(|s: &Loaded| skills::tokens(&s.instructions)).sum();
+        let most = self.steps.map_or(MAX_SKILL_TOKENS, |s| s.for_skills());
+        if size > most {
+            return Err(format!(
+                "the chosen skills are too long for this model: about {size} tokens, and {most} fit. Choose fewer, or another model"
+            ));
+        }
+        if used != before {
+            let names: Vec<_> =
+                loaded.iter().map(|s| format!("{} ({})", plain(&s.used.name), s.used.checksum.get(..8).unwrap_or_default())).collect();
+            if !names.is_empty() {
+                note(format!("with the skill{} {}", if names.len() == 1 { "" } else { "s" }, names.join(", ")));
+            }
+        }
+        run.skills = used;
+        Ok(loaded)
     }
 
     /// One call for the whole answer, with the files in it if the card has any. `Err` is

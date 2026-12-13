@@ -38,6 +38,8 @@ pub struct StepLimits {
 const MAX_REPEATS: usize = 3;
 /// Unusable replies in a row that end the run.
 const MAX_UNUSABLE: u32 = 3;
+/// Most tokens of skills, however much the model can take in.
+pub(crate) const MAX_SKILL_TOKENS: u32 = 6000;
 /// Most files that are listed one by one. Beyond that, folders are summed up.
 const MAX_LISTED: usize = 200;
 /// Characters of a path or search that the call log keeps.
@@ -62,6 +64,11 @@ impl StepLimits {
     /// Bytes of all results of one step.
     fn all_results(&self) -> usize {
         (self.room() / 2).min(48 * 1024)
+    }
+
+    /// Tokens of skills, which are sent with every step.
+    pub(crate) fn for_skills(&self) -> u32 {
+        (self.context_tokens / 8).min(MAX_SKILL_TOKENS)
     }
 
     /// Bytes of files that are sent at the start without being asked for.

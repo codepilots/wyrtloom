@@ -777,6 +777,20 @@ mod tests {
     }
 
     #[test]
+    fn turning_skills_on_asks_where_they_are_read_and_kept() {
+        let t = Trial::new(SHIPPED);
+        const SKILLS: &str = "wyrtloom-skills";
+        let asked = t.agree(json!({ "plugins": { SKILLS: { "enabled": true, "settings": { "folders": ["/home/you/.agents/skills"] } } } }));
+        assert_eq!(asked, [
+            format!("Let {SKILLS} read files in /home/you/.agents/skills."),
+            format!("Let {SKILLS} write files in ./skills."),
+        ]);
+        let cfg = wyrtloom_config::from_str(&t.text()).unwrap();
+        plugins::could_boot(&cfg, &t.store.wiring(&cfg)).unwrap();
+        t.refused(json!({ "plugins": { SKILLS: { "settings": { "folders": ["/"] } } } }), "full path");
+    }
+
+    #[test]
     fn only_what_was_shown_is_agreed_to() {
         let t = Trial::new(SHIPPED);
         let auto = json!({ "sections": { "delegation": { "mode": "auto" } }, "agreed": ["something else"] });

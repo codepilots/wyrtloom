@@ -126,6 +126,7 @@ impl Rig {
                 hub: self.hub.clone(),
                 others: self.others.clone(),
                 router: self.router.clone(),
+                skills: None,
                 order: std::sync::Arc::new([]),
             },
             poll: Duration::from_millis(5),
