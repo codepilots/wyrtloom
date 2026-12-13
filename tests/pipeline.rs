@@ -20,7 +20,7 @@ use wyrtloom_core::provider::{
     ModelDescriptor, ProviderError, Usage,
 };
 use wyrtloom_core::order::Place;
-use wyrtloom_core::skills::{Contents, FoundSkill, Loaded, SkillChange, SkillDetail, SkillError, SkillHit, SkillInfo, SkillStore, UsedSkill};
+use wyrtloom_core::skills::{Contents, FoundSkill, Loaded, Review, Standing, SkillChange, SkillDetail, SkillError, SkillHit, SkillInfo, SkillStore, UsedSkill};
 use wyrtloom_core::types::{ActorId, Money, TaskId, Timestamp};
 use wyrtloom_core::worker::Worker;
 
@@ -706,6 +706,7 @@ impl SkillStore for OneSkill {
     fn write(&self, _: &str, _: ActorId) -> Result<UsedSkill, SkillError> { unimplemented!() }
     fn accept(&self, _: &str, _: &str, _: ActorId, _: bool) -> Result<(), SkillError> { unimplemented!() }
     fn refuse(&self, _: &str, _: &str, _: ActorId) -> Result<(), SkillError> { unimplemented!() }
+    fn reviewed(&self, _: &str, _: &str, _: Vec<Review>, _: Option<Standing>, _: ActorId) -> Result<(), SkillError> { unimplemented!() }
     fn change(&self, _: &str, _: &SkillChange, _: ActorId) -> Result<(), SkillError> { unimplemented!() }
 }
 

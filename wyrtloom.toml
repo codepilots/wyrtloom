@@ -75,6 +75,12 @@ max_parts = 5    # cards in one split
 max_cards = 20   # cards created below one starting card
 max_calls = 100  # LLM calls by that card and everything below it
 
+[skills]
+# Who says yes to a skill. "ask": a person, each time. "check": those that a check finds fine
+# are used at once, if it has passed its test on the Skills page. See docs/skills.md.
+new     = "ask"
+updates = "ask"    # new versions of skills in use
+
 [agent]
 # An agent that works on a project's files goes step by step: it uses tools, sees the
 # results and goes on. Not used with a provider that can run commands (Hermes), which
@@ -277,6 +283,9 @@ listens      = [{ topic = "work.finished", version = "1.0", answers = true, requ
 
 # wyrtloom-skill-picker has a model pick skills for cards that nobody chose any for. It is
 # turned on in Settings too. See docs/skills.md.
+
+# wyrtloom-skill-check has a model read each new version of a skill and say whether it is
+# safe. It is turned on in Settings too. See docs/skills.md and [skills].
 
 # wyrtloom-router-switchyard picks a model for cards that choose "auto". It is turned on in
 # Settings too, if the host was built with it. See docs/routing.md.

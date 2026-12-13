@@ -4526,6 +4526,7 @@ dependencies = [
  "wyrtloom-review-tests",
  "wyrtloom-router-switchyard",
  "wyrtloom-secret-scan",
+ "wyrtloom-skill-check",
  "wyrtloom-skill-picker",
  "wyrtloom-skills",
  "wyrtloom-stall-watch",
@@ -4743,6 +4744,15 @@ name = "wyrtloom-secret-scan"
 version = "0.1.0"
 dependencies = [
  "regex",
+ "serde_json",
+ "wyrtloom-core",
+]
+
+[[package]]
+name = "wyrtloom-skill-check"
+version = "0.1.0"
+dependencies = [
+ "serde",
  "serde_json",
  "wyrtloom-core",
 ]

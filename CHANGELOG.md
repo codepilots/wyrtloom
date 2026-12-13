@@ -2,6 +2,16 @@
 
 ---
 
+## A model can check skills (2026-12-13)
+
+- **New versions of skills can be checked by a model,** which lists what they make an agent do and judges it. Harmful ones are refused, unless you accept them after a second question. New contract `wyrtloom.skill_checker`.
+- **New setting `[skills]`:** whether versions that the check finds fine may be used without your yes. Off, and locked until the check has passed a test of 20 made-up skills. See `docs/skills.md`.
+- **New plugin `wyrtloom-skill-check`.** It is off until you turn it on in Settings.
+- `SkillStore::reviewed`, `Version::reviews`, `SkillInfo::unseen` and `CoreHandles::skill_checks`, which other stores and frontends have to add.
+- **Building now needs `../wyrtloom-skill-check`** beside this repo.
+
+---
+
 ## A plugin can pick the skills (2026-12-13)
 
 - **Cards that nobody chose skills for can have them picked,** at most two, by one short question to a model. New contract `wyrtloom.skill_picker`, described in `docs/skills.md`.

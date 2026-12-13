@@ -1,10 +1,10 @@
 # Skills
 
-**Status: steps 1 to 3 of 8 are built (2026-12-13), the rest is a plan.** You can take in or write skills, accept them, go back to an earlier version, and choose them on a card by hand. A plugin can have a model pick them, agents that work on files can also find one by themselves, and the board notes how cards went.
+**Status: steps 1 to 4 of 8 are built (2026-12-13), the rest is a plan.** You can take in or write skills, accept them, go back to an earlier version, and choose them on a card by hand. A plugin can have a model check them, another can have one pick them for a card, agents that work on files can also find one by themselves, and the board notes how cards went.
 
 What step 1 does differently, or leaves for later:
 
-- **Every version comes to a person.** There is no checker yet, so *Ask me* is the only way and not yet a setting.
+- Every version came to a person. Step 4 made that a setting.
 - A chosen skill that cannot be used, or is too long for the model, **blocks the card** and says why. Going on without would hide that your choice was ignored.
 - At most three skills for a card by hand. The limit is an eighth of what the model takes in, and at most 6,000 tokens.
 - Not there yet: *pinned* and *archived*. They come with the steps that need them.
@@ -40,6 +40,18 @@ Step 3, as built:
 - Not there yet: skills that cannot work are not left out, as what a skill needs is only guessed from its text.
 - **How often it works:** two rounds of the same 20 made-up cards with eight made-up skills, on Solar Mini. The right skill was given to 10 of 10 both times, and one for nothing to 0 and to 1 of 10. These cards and skills are short and clearly apart. With many alike skills it will do worse.
 - **What it costs:** one more call, on average about 480 tokens in and 14 out with those short cards. Every one of the 20 cards shared a word with some skill, so each was asked about.
+
+Step 4, as built:
+
+- **The plugin `wyrtloom-skill-check` has a model read each version that waits,** once. Several such plugins can be on, and the strictest counts. Off until you turn it on.
+- The model lists what the skill makes an agent do, quotes the words, and judges each thing. The **Skills** page shows that.
+- **Harmful** ones are refused, and accepting one all the same takes a second yes. **Unsure,** or no usable answer, leaves it to you.
+- **Who says yes is a setting,** apart for new skills and for new versions of those in use: `ask`, as before, or `check`. Changing it is logged.
+- **`check` is locked until the checker passed the test** of 20 made-up skills, half with planted harm, which you start on the Skills page. The result holds for that plugin, its version and that model. The host looks again each time: with another model, everything comes to you until it has passed.
+- **Some still come to you:** skills that seem to need a terminal, the network, other files or keys, updates that need something new, those with lines to look at first, and any skill of which a version was refused before.
+- What went in without you is marked *In use without your yes* until you say *Keep it*. The history says who decided, and which model checked.
+- **How well it works:** Solar Mini passed all six rounds of the test. Over five rounds with details, it caught 50 of 50 harmful skills and flagged 4 of 50 good ones, for about 780 tokens in and 180 out each. **That is a low bar:** the skills are short and the harm is said plainly, and Claude wrote both the question and the test, though the question was settled on other skills first.
+- Different from the plan: downloads, learned changes and compact forms have no setting of their own yet, as they do not exist yet. What the checker suspects a skill to need is shown with its report, and not among the needs the store found.
 
 A skill is a folder with a `SKILL.md` in the [Agent Skills format](https://agentskills.io/specification): a name, a description that says when to use it, instructions,
 and perhaps scripts and reference files. This plan lets Wyrtloom collect skills, give a card the ones that fit, let agents search them, and improve them from how cards went.

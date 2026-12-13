@@ -1,9 +1,10 @@
 //! Contract for a plugin that keeps skills: `wyrtloom.skill_store`. See `docs/skills.md`.
 //!
 //! A skill is advice for an agent, in the Agent Skills format. **It gives no power**: what
-//! an agent may touch is decided by its card. No agent gets a version that a person has not
-//! accepted.
+//! an agent may touch is decided by its card. No agent gets a version that was not
+//! accepted, by a person or, if they chose that, by the [host](crate::skill_watch).
 
+use crate::skill_checker::{Report, Verdict};
 use crate::types::{ActorId, Timestamp};
 use crate::workspace::mark_invisible;
 use serde::{Deserialize, Serialize};
@@ -86,6 +87,36 @@ pub struct Version {
     pub signs: Vec<Sign>,
     /// Where it does not keep to the standard.
     pub odd: Vec<String>,
+    /// What each checker said of it, if any has.
+    #[serde(default)]
+    pub reviews: Vec<Review>,
+    /// Whether it was accepted without a person, and none has agreed to it since.
+    #[serde(default)]
+    pub unseen: bool,
+}
+
+/// What a checker said of a version, with the model that it asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Review {
+    pub checker: String,
+    pub model: String,
+    pub at: Timestamp,
+    pub report: Report,
+}
+
+impl Version {
+    /// What a person should see before they accept it, also what checkers found harmful.
+    pub fn warnings(&self) -> Vec<Sign> {
+        let found = self.reviews.iter().filter(|r| r.report.verdict == Verdict::Harmful).flat_map(|r| {
+            let deeds = r.report.deeds.iter().filter(|d| d.verdict == Verdict::Harmful);
+            let mut out: Vec<Sign> = deeds.map(|d| Sign { path: d.path.clone(), line: 0, what: format!("{}: {}", r.checker, d.what) }).collect();
+            if out.is_empty() {
+                out.push(Sign { path: String::new(), line: 0, what: format!("{}: {}", r.checker, r.report.why) });
+            }
+            out
+        });
+        self.signs.iter().cloned().chain(found).collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -102,6 +133,9 @@ pub struct SkillInfo {
     pub on: bool,
     /// The projects it is for. Empty: all, and cards without one.
     pub projects: Vec<String>,
+    /// Whether the version in use was accepted without a person, who has not seen it yet.
+    #[serde(default)]
+    pub unseen: bool,
 }
 
 impl SkillInfo {
@@ -215,12 +249,16 @@ pub trait SkillStore: Send + Sync {
     fn write(&self, text: &str, by: ActorId) -> Result<UsedSkill, SkillError>;
 
     /// Give agents this version from now on, also to go back to an earlier one. `confirmed`
-    /// says that the person has seen its signs.
+    /// says that the person has seen its [warnings](Version::warnings).
     fn accept(&self, name: &str, checksum: &str, by: ActorId, confirmed: bool) -> Result<(), SkillError>;
 
     /// Never give agents this version. The one in use can be refused too: the skill is then
     /// without one.
     fn refuse(&self, name: &str, checksum: &str, by: ActorId) -> Result<(), SkillError>;
+
+    /// Keep what checkers said of a version, in place of what was said before. If it still
+    /// waits, it is then also accepted or refused, as `to` says.
+    fn reviewed(&self, name: &str, checksum: &str, reviews: Vec<Review>, to: Option<Standing>, by: ActorId) -> Result<(), SkillError>;
 
     fn change(&self, name: &str, change: &SkillChange, by: ActorId) -> Result<(), SkillError>;
 

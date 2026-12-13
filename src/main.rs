@@ -8,7 +8,8 @@ use plugins::{Mode, Plugins, Wiring};
 use settings::HostSettings;
 use wyrtloom_core::frontend::{CoreHandles, ProviderInfo, ReadOnlyLog};
 use wyrtloom_core::model_router::AUTO;
-use wyrtloom_config::{Config, DelegationMode, DelegationSection};
+use wyrtloom_core::skill_watch::{SkillChecks, SkillWatch, WithoutYes};
+use wyrtloom_config::{Config, DelegationMode, DelegationSection, SkillMode};
 use wyrtloom_core::kanban::Limits;
 use wyrtloom_core::check::Checks;
 use wyrtloom_core::hub::Hub;
@@ -80,6 +81,9 @@ fn recorder(names: bool) -> anyhow::Result<Recorder> {
     let key = wyrtloom_dashboard_api::server::load_or_create_key(&format!("{}/stamp.key", plugins::CHECK_DATA))?;
     Ok(Recorder { security: SecurityModule::with_key(key, SecurityPolicy::deny_all()), names })
 }
+
+/// How the check of skills did in its test.
+const SKILL_TEST: &str = "skill-test.json";
 
 /// The smallest output budget in which an agent can write down a whole plan.
 const DELEGATION_OUTPUT_TOKENS: u32 = 2048;
@@ -215,28 +219,6 @@ fn serve(
             bus: Default::default(),
         })
     });
-    let core = CoreHandles {
-        providers: plugins.providers.iter().map(|p| p.info.clone()).chain(picked.clone()).collect(),
-        recorder,
-        settings: Some(Arc::new(HostSettings::new(cfg.clone(), wiring.config_path.clone(), plugins.bus.clone()))),
-        board: plugins.kanban.clone(),
-        calls: Arc::new(ReadOnlyLog::new(plugins.logger.clone())),
-        workspace: plugins.workspace.clone(),
-        skills: plugins.skills.clone(),
-        config_path: wiring.config_path,
-    };
-    for note in plugins::notes(cfg)? {
-        println!("[boot] {note}");
-    }
-    if let Some(workspace) = &plugins.workspace {
-        let projects = workspace.projects();
-        println!("[boot] projects: {}", if projects.is_empty() { "none yet".into() } else { projects.join(", ") });
-        for (project, why) in workspace.all_off() {
-            println!("[boot] the project '{project}' is switched off: {why}");
-        }
-    } else if !cfg.projects.is_empty() {
-        println!("[boot] projects are switched off, as no [[plugin]] that provides wyrtloom.workspace is enabled");
-    }
     let worker = |n| Worker {
         pipeline: Pipeline {
             kanban: plugins.kanban.clone(),
@@ -264,6 +246,47 @@ fn serve(
         },
         poll: Duration::from_millis(500),
     };
+    let watch = plugins.skills.clone().filter(|_| !plugins.skill_checkers.is_empty()).map(|store| {
+        let without_yes = WithoutYes { new: cfg.skills.new == SkillMode::Check, updates: cfg.skills.updates == SkillMode::Check };
+        let asker = Arc::new(worker(0).pipeline);
+        Arc::new(SkillWatch::new(store, plugins.skill_checkers, asker, without_yes, Some(SKILL_TEST.into())))
+    });
+    let skill_checks = watch.clone().map(|w| w as Arc<dyn SkillChecks>);
+    match &skill_checks {
+        Some(checks) => {
+            let status = checks.status();
+            let models: Vec<_> = status.checkers.iter().map(|c| format!("{} with {}", c.name, c.model.as_deref().unwrap_or("no model"))).collect();
+            println!("[boot] new versions of skills are checked: {}", models.join(", "));
+            if status.without_yes != WithoutYes::default() {
+                println!("[boot] {}", if status.passed { "those found fine may go without a person's yes, as [skills] says" } else { "a person still says yes to each, as the check has not passed its test" });
+            }
+        }
+        None if cfg.skills != Default::default() => println!("[boot] a person says yes to each skill, as nothing checks them"),
+        None => {}
+    }
+    let core = CoreHandles {
+        providers: plugins.providers.iter().map(|p| p.info.clone()).chain(picked.clone()).collect(),
+        recorder,
+        settings: Some(Arc::new(HostSettings::new(cfg.clone(), wiring.config_path.clone(), plugins.bus.clone()).with_checks(skill_checks.clone()))),
+        board: plugins.kanban.clone(),
+        calls: Arc::new(ReadOnlyLog::new(plugins.logger.clone())),
+        workspace: plugins.workspace.clone(),
+        skills: plugins.skills.clone(),
+        skill_checks,
+        config_path: wiring.config_path,
+    };
+    for note in plugins::notes(cfg)? {
+        println!("[boot] {note}");
+    }
+    if let Some(workspace) = &plugins.workspace {
+        let projects = workspace.projects();
+        println!("[boot] projects: {}", if projects.is_empty() { "none yet".into() } else { projects.join(", ") });
+        for (project, why) in workspace.all_off() {
+            println!("[boot] the project '{project}' is switched off: {why}");
+        }
+    } else if !cfg.projects.is_empty() {
+        println!("[boot] projects are switched off, as no [[plugin]] that provides wyrtloom.workspace is enabled");
+    }
     let interrupted = worker(1).recover().map_err(|e| anyhow::anyhow!("recovering tasks: {e}"))?;
     if interrupted > 0 {
         println!("[worker] {interrupted} interrupted task(s) marked blocked");
@@ -283,6 +306,9 @@ fn serve(
     for n in 1..=parallel {
         let worker = worker(n);
         supervise("worker", tx.clone(), move || worker.run().to_string());
+    }
+    if let Some(watch) = watch {
+        supervise("the check of skills", tx.clone(), move || watch.run());
     }
     println!("[worker] waiting for requested tasks, {parallel} at a time");
     match plugins.frontend {

@@ -57,6 +57,7 @@ The contract ids and their v0.1 floor versions come from
 | `wyrtloom.model_router` | `0.1.0`, see [routing.md](routing.md) |
 | `wyrtloom.skill_store` | `0.1.0`, see [skills.md](skills.md) |
 | `wyrtloom.skill_picker` | `0.1.0`, see [skills.md](skills.md) |
+| `wyrtloom.skill_checker` | `0.1.0`, see [skills.md](skills.md) |
 
 ---
 

@@ -25,10 +25,11 @@ use crate::check::{Checked, Checks};
 use crate::hub::{Gate, Hub};
 use crate::inspect;
 use crate::messages::{Saved, Stand};
-use crate::model_router::{CardToRoute, ModelRouter, Pick, Turn, AUTO, MAX_QUESTIONS};
+use crate::model_router::{CardToRoute, Choice, ModelRouter, Pick, Turn, AUTO, MAX_QUESTIONS};
 use crate::logger::{CallLog, CallLogger, CallOutcome, MAX_OUTPUT_BYTES};
 use crate::order::Place;
 use crate::profile::TaskProfile;
+use crate::skill_watch::Asker;
 use crate::skill_picker::{self, CardToEquip, SkillPick, SkillPicker};
 use crate::skills::{self, Loaded, SkillError, SkillStore};
 use crate::provider::{GenerationRequest, LlmProvider, Message, MessageRole, ProviderError};
@@ -1555,6 +1556,24 @@ impl Pipeline {
             )
             .ok();
         PipelineOutcome::Blocked { task_id, reason }
+    }
+}
+
+/// What calls for checks of skills are logged under, as they belong to no card.
+pub const SKILL_CHECKS: TaskId = TaskId::from_u128(0x736b_696c_6c2d_4368_8563_6b73_0000_0001);
+
+impl Asker for Pipeline {
+    fn name(&self, choice: &Choice) -> Option<String> {
+        let with = self.model(choice)?;
+        if with.order.is_empty() {
+            return Some(format!("{} {}", with.profile.provider, with.profile.model));
+        }
+        Some(with.order.iter().map(|p| format!("{} {}", p.name, p.model)).collect::<Vec<_>>().join(", then "))
+    }
+
+    fn ask(&self, choice: &Choice, question: &crate::model_router::Question) -> Result<String, String> {
+        let with = self.model(choice).ok_or("the model to ask is not set up")?;
+        with.generate(SKILL_CHECKS, &question.messages, question.max_output_tokens, &question.schema)
     }
 }
 

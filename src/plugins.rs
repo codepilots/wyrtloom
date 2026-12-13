@@ -33,7 +33,9 @@ use wyrtloom_core::provider::LlmProvider;
 use wyrtloom_core::router::{Keeper, Router};
 use wyrtloom_core::sandbox::SandboxRuntime;
 use wyrtloom_core::security::{SecurityModule, SecurityPolicy};
+use wyrtloom_core::skill_checker::SkillChecker;
 use wyrtloom_core::skill_picker::SkillPicker;
+use wyrtloom_core::skill_watch::NamedChecker;
 use wyrtloom_core::skills::SkillStore;
 use wyrtloom_core::settings::{ModelsOffered, Settings as Described, Values};
 use wyrtloom_core::storage::validate_db_path;
@@ -115,6 +117,8 @@ pub struct Plugins {
     pub skills: Option<Arc<dyn SkillStore>>,
     /// Picks skills for cards that nobody chose any for, if one is enabled.
     pub skill_picker: Option<Arc<dyn SkillPicker>>,
+    /// All of them judge each version of a skill.
+    pub skill_checkers: Vec<NamedChecker>,
     /// Present when serving with a frontend enabled.
     pub frontend: Option<Arc<dyn Frontend>>,
     /// Held while serving: one worker per board, and one writer of the frontend's
@@ -153,6 +157,8 @@ enum Construct {
     SkillStore(fn(&Values) -> Result<Arc<dyn SkillStore>>),
     /// Starting it opens nothing.
     SkillPicker(fn(&Values) -> Result<Arc<dyn SkillPicker>>),
+    /// Starting it opens nothing.
+    SkillCheck(fn(&Values) -> Result<Arc<dyn SkillChecker>>),
 }
 
 impl Construct {
@@ -171,12 +177,16 @@ impl Construct {
             Construct::ModelRouter(_) => "wyrtloom.model_router",
             Construct::SkillStore(_) => "wyrtloom.skill_store",
             Construct::SkillPicker(_) => "wyrtloom.skill_picker",
+            Construct::SkillCheck(_) => "wyrtloom.skill_checker",
         }
     }
 
     /// Whether several enabled plugins may provide this contract.
     fn is_shared(&self) -> bool {
-        matches!(self, Construct::Provider(..) | Construct::Workspace(_) | Construct::Check(_) | Construct::Listener(_))
+        matches!(
+            self,
+            Construct::Provider(..) | Construct::Workspace(_) | Construct::Check(_) | Construct::Listener(_) | Construct::SkillCheck(_)
+        )
     }
 }
 
@@ -397,6 +407,15 @@ static CATALOG: &[Builtin] = &[
         needs: |_, _| Ok(vec![]),
         messages: Messages::default,
         construct: Construct::SkillPicker(|values| Ok(Arc::new(wyrtloom_skill_picker::Picker::new(values)))),
+    },
+    Builtin {
+        name: "wyrtloom-skill-check",
+        version: (0, 1, 0),
+        class: PluginClass::Safe,
+        settings: wyrtloom_skill_check::settings,
+        needs: |_, _| Ok(vec![]),
+        messages: Messages::default,
+        construct: Construct::SkillCheck(|values| Ok(Arc::new(wyrtloom_skill_check::Checker::new(values)))),
     },
     Builtin {
         name: "wyrtloom-check-python",
@@ -620,6 +639,7 @@ fn verify<'a>(cfg: &'a Config, wiring: &Wiring) -> Result<(BootstrappedSystem, S
     check_orders(&selected, wiring)?;
     model_router(&selected, wiring)?;
     skill_picker(&selected, wiring)?;
+    skill_checkers(&selected, wiring)?;
     topics(cfg)?;
     // Locks and branches cannot hold an agent that has a terminal of its own.
     let runs_commands = selected.iter().any(|(b, _)| b.runs_commands(wiring));
@@ -710,6 +730,20 @@ fn may_use(selected: &Selected, wiring: &Wiring, name: &str, choice: &Option<Str
         choice.as_deref().unwrap_or("the usual provider")
     );
     Ok(())
+}
+
+/// The plugins that check skills. They read what strangers wrote, so a model that can run
+/// commands is never asked, not even as the usual one.
+fn skill_checkers(selected: &Selected, wiring: &Wiring) -> Result<Vec<NamedChecker>> {
+    let mut found = vec![];
+    for (b, entry) in selected {
+        let Construct::SkillCheck(open) = &b.construct else { continue };
+        let checker = open(&plugin_values(entry)?).with_context(|| format!("plugin '{}' failed to start", b.name))?;
+        may_use(selected, wiring, b.name, &checker.asks())?;
+        let (major, minor, patch) = b.version;
+        found.push(NamedChecker { name: b.name.into(), version: format!("{major}.{minor}.{patch}"), checker });
+    }
+    Ok(found)
 }
 
 /// The plugin that picks skills, if one is enabled. Without a store it has nothing to do,
@@ -923,6 +957,7 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
         skills,
         model_router: model_router(&selected, wiring)?,
         skill_picker: skill_picker(&selected, wiring)?,
+        skill_checkers: skill_checkers(&selected, wiring)?,
         providers,
         kanban,
         logger: start(logger, wiring)?,
@@ -1576,6 +1611,22 @@ mod tests {
         let id = config(&format!("{SHIPPED}\n{CHOICE}")).choices[0].id.clone();
         let cfg = config(&format!("{text}\n{hermes}\n{}", entry(&id)));
         assert_refused(&cfg, &in_memory(&cfg), "can run commands");
+    }
+
+    #[test]
+    fn skills_are_never_checked_by_a_model_that_runs_commands() {
+        let entry = |judge: &str| format!("[[plugin]]\nname = \"wyrtloom-skill-check\"\nversion = \"0.1.0\"\nclass = \"safe\"\nimplements = [{{ contract = \"wyrtloom.skill_checker\", version = \"0.1.0\" }}]\n[plugin.settings]\njudge = \"{judge}\"\n");
+        let cfg = config(&format!("{SHIPPED}\n{}", entry("")));
+        assert_eq!(boot(&cfg, &in_memory(&cfg)).unwrap().1.skill_checkers[0].name, "wyrtloom-skill-check");
+        let hermes = CHOICE.replace("ollama", "hermes").replace("127.0.0.1", "localhost");
+        let text = SHIPPED
+            .replace("enabled      = false\nname         = \"wyrtloom-provider-hermes\"", "name = \"wyrtloom-provider-hermes\"")
+            .replace("allow_shell = false", "allow_shell = true");
+        let id = config(&format!("{SHIPPED}\n{CHOICE}")).choices[0].id.clone();
+        let cfg = config(&format!("{text}\n{hermes}\n{}", entry(&id)));
+        assert_refused(&cfg, &in_memory(&cfg), "can run commands");
+        let cfg = config(&format!("{SHIPPED}\n{}", entry("gone")));
+        assert!(could_boot(&cfg, &in_memory(&cfg)).is_err_and(|e| format!("{e:#}").contains("'gone', which does not exist")));
     }
 
     #[test]

@@ -9,6 +9,7 @@ use crate::kanban::KanbanBoard;
 use crate::logger::{CallLog, CallLogger, LogError};
 use crate::report::Recorder;
 use crate::settings::SettingsStore;
+use crate::skill_watch::SkillChecks;
 use crate::skills::SkillStore;
 use crate::types::TaskId;
 use crate::router::Router;
@@ -72,6 +73,8 @@ pub struct CoreHandles {
     pub settings: Option<Arc<dyn SettingsStore>>,
     /// For looking after skills. `None` if the host keeps none.
     pub skills: Option<Arc<dyn SkillStore>>,
+    /// What checks them. `None` if nothing does.
+    pub skill_checks: Option<Arc<dyn SkillChecks>>,
     /// The providers a card may run with. The first is the usual one.
     pub providers: Vec<ProviderInfo>,
     /// The `wyrtloom.toml` the host was started with.

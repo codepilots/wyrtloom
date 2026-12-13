@@ -7,11 +7,12 @@ use std::sync::{Arc, Mutex};
 use anyhow::{anyhow, ensure, Result};
 use serde_json::Value;
 use wyrtloom_config::sections::{self, plugin_values, SECTIONS};
-use wyrtloom_config::{Config, PluginEntry, ProviderChoice, ProviderPlace, ProviderSection, SecuritySection};
+use wyrtloom_config::{Config, PluginEntry, ProviderChoice, ProviderPlace, ProviderSection, SecuritySection, SkillMode};
 use wyrtloom_core::check;
 use wyrtloom_core::bus::MessageBus;
 use wyrtloom_core::messages::{self, in_words as version, listening, Allowed, Listen, ListenInfo, Listening};
 use wyrtloom_core::plugin::Capability;
+use wyrtloom_core::skill_watch::SkillChecks;
 use wyrtloom_core::settings::{Change, Group, ModelChoice, ModelPlace, ModelsOffered, Overview, PluginGroup, SettingsError, SettingsStore, Values};
 use wyrtloom_core::workspace::{mark_invisible, Workspace};
 
@@ -26,11 +27,17 @@ pub struct HostSettings {
     /// Held while a change is made, and while a project is prepared.
     changing: Mutex<()>,
     preparing: Mutex<()>,
+    /// Says whether skills may go without a person's yes.
+    checks: Option<Arc<dyn SkillChecks>>,
 }
 
 impl HostSettings {
     pub fn new(running: Config, path: String, bus: Option<Arc<dyn MessageBus>>) -> Self {
-        Self { running, path, bus, changing: Mutex::new(()), preparing: Mutex::new(()) }
+        Self { running, path, bus, changing: Mutex::new(()), preparing: Mutex::new(()), checks: None }
+    }
+
+    pub fn with_checks(self, checks: Option<Arc<dyn SkillChecks>>) -> Self {
+        Self { checks, ..self }
     }
 
     fn load(&self) -> Result<(String, Config), SettingsError> {
@@ -39,6 +46,24 @@ impl HostSettings {
         let text = std::fs::read_to_string(&self.path).map_err(|_| failed())?;
         let cfg = wyrtloom_config::from_str(&text).map_err(|_| failed())?;
         Ok((text, cfg))
+    }
+
+    /// Skills go without a person's yes only with a check that has passed its test. The
+    /// host looks at that again each time, as the model may change later.
+    fn may_skip_yes(&self, old: &Config, text: &str) -> Result<(), SettingsError> {
+        let new = wyrtloom_config::from_str(text).map_err(|e| refused(e.into()))?.skills;
+        let chosen = |was: SkillMode, now: SkillMode| now == SkillMode::Check && was != now;
+        if !chosen(old.skills.new, new.new) && !chosen(old.skills.updates, new.updates) {
+            return Ok(());
+        }
+        if self.checks.as_ref().is_some_and(|c| c.status().passed) {
+            return Ok(());
+        }
+        Err(SettingsError::Refused(
+            "skills can only go without your yes when the check has passed its test. Turn on the plugin wyrtloom-skill-check, restart, and run the \
+             test on the Skills page"
+                .into(),
+        ))
     }
 
     fn wiring(&self, cfg: &Config) -> Wiring {
@@ -136,6 +161,7 @@ impl SettingsStore for HostSettings {
         let _changing = self.changing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (text, cfg) = self.load()?;
         let planned = plan(&text, &cfg, change, |cfg| self.wiring(cfg)).map_err(refused)?;
+        self.may_skip_yes(&cfg, &planned.text)?;
         if planned.questions.iter().any(|q| !change.agreed.contains(q)) {
             return Err(SettingsError::NeedsAgreement(planned.questions.into_iter().collect()));
         }
@@ -806,6 +832,32 @@ mod tests {
         plugins::could_boot(&cfg, &t.store.wiring(&cfg)).unwrap();
     }
 
+    /// A check that has passed its test, or not.
+    struct Tested(bool);
+
+    impl SkillChecks for Tested {
+        fn status(&self) -> wyrtloom_core::skill_watch::ChecksStatus {
+            wyrtloom_core::skill_watch::ChecksStatus { passed: self.0, ..Default::default() }
+        }
+        fn test(&self, _: String) -> Result<(), wyrtloom_core::skills::SkillError> { unimplemented!() }
+        fn check(&self, _: &str, _: &str) -> Result<(), wyrtloom_core::skills::SkillError> { unimplemented!() }
+    }
+
+    #[test]
+    fn skills_go_without_a_yes_only_after_the_test_was_passed() {
+        let on = json!({ "sections": { "skills": { "new": "check" } } });
+        let mut t = Trial::new(SHIPPED);
+        t.refused(on.clone(), "passed its test");
+        t.store.checks = Some(Arc::new(Tested(false)));
+        t.refused(on.clone(), "passed its test");
+        t.store.checks = Some(Arc::new(Tested(true)));
+        assert_eq!(t.agree(on), ["Let agents use new skills that no person has read, if a check finds them fine."]);
+        // Other changes, and going back, need no test.
+        t.store.checks = None;
+        t.store.change(&change(json!({ "sections": { "agent": { "max_steps": 20 } } }))).unwrap();
+        t.store.change(&change(json!({ "sections": { "skills": { "new": "ask" } } }))).unwrap();
+    }
+
     #[test]
     fn only_what_was_shown_is_agreed_to() {
         let t = Trial::new(SHIPPED);
@@ -896,7 +948,7 @@ mod tests {
         assert_eq!(entry.may, (messages::Right::ALL.iter().copied()).filter(|r| ["cards", "work", "ask"].contains(&json!(r).as_str().unwrap())).collect::<Vec<_>>());
         assert!(plugins::notes(&cfg).unwrap().is_empty());
         // The config file can allow less, and then says so.
-        let less = t.text().replace("\"ask\"", "").replace("\"work\", ]", "\"work\"]");
+        let less = t.text().replace("\"work\", \"ask\"", "\"work\"");
         assert!(plugins::notes(&wyrtloom_config::from_str(&less).unwrap()).unwrap()[0].contains("costs model calls"));
         let shown = t.store.overview().unwrap().plugins.into_iter().find(|p| p.group.id == REVIEW).unwrap();
         assert!(shown.permissions.iter().any(|p| p.contains("read cards")));
