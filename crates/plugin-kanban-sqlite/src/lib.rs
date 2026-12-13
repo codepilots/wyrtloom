@@ -1334,6 +1334,7 @@ fn end_run(conn: &Connection, id: TaskId, ending: Ending) -> Result<(), KanbanEr
         project: card.work.map(|w| w.project),
         ending: if ending == Ending::Anew && run.reply.is_none() && run.finished.is_none() { Ending::Broken } else { ending },
         at: Timestamp::now(),
+        picked: run.skill_pick.is_some() && !run.skills.is_empty(),
         given: run.skills,
         opened: run.opened,
         offered: run.offered,

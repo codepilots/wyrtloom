@@ -1,6 +1,6 @@
 # Skills
 
-**Status: steps 1 and 2 of 8 are built (2026-12-13), the rest is a plan.** You can take in or write skills, accept them, go back to an earlier version, and choose them on a card by hand. Agents that work on files can also find one by themselves, and the board notes how cards went.
+**Status: steps 1 to 3 of 8 are built (2026-12-13), the rest is a plan.** You can take in or write skills, accept them, go back to an earlier version, and choose them on a card by hand. A plugin can have a model pick them, agents that work on files can also find one by themselves, and the board notes how cards went.
 
 What step 1 does differently, or leaves for later:
 
@@ -16,7 +16,7 @@ Step 2, as built:
 - **The host searches first,** with the words of the task, and shows up to five hits at the start. This costs no model call. Left to themselves, agents often did not search at all.
 - At most three skills are opened for a card. One that goes on gets the same versions again.
 - If the store fails, the agent is told to go on without. A card never ends because of it.
-- **How often it works:** in one round of ten made-up cards with four skills, Solar Mini opened the right skill on 2 of the 6 that had one, and none on the other 4. It saw the right one and went ahead without. The picker of step 3 is meant to mend that.
+- **How often it works:** in one round of ten made-up cards with four skills, Solar Mini opened the right skill on 2 of the 6 that had one, and none on the other 4. It saw the right one and went ahead without. The picker of step 3 mends that.
 - **The record** is one entry for each run that ended, without any text of the card, also for runs without skills. It is written by the board in the same transaction as the end.
 
 | Ending | Counts as |
@@ -29,6 +29,17 @@ Step 2, as built:
 - A card that a person stops, without throwing changes away, has no entry until it ends in one of these ways.
 - A run that used up all its replies and was then started over counts as *not judged*, as the board cannot tell it from one that lost its connection.
 - Entries start with this version. Cards that ended before are not in it.
+
+Step 3, as built:
+
+- **The plugin `wyrtloom-skill-picker` picks for cards that were left open,** also for those without files. It is off until you turn it on. The host searches, and only if there are hits does the plugin ask: which of these, at most two, or none.
+- The model that runs the card answers, unless you name another one in the plugin's settings. The question counts towards the card's limit of calls.
+- **If a skill was picked,** the agent gets it at the start and does not look for others. **If none fits,** it is not shown the hits, but may still search. **If picking fails,** the card says so and goes on as if there were no plugin.
+- A picked skill that is too long for the model or cannot be loaded is left out whole, and the history says so. One that a person chose still blocks the card.
+- A card that goes on is not picked for again.
+- Not there yet: skills that cannot work are not left out, as what a skill needs is only guessed from its text.
+- **How often it works:** two rounds of the same 20 made-up cards with eight made-up skills, on Solar Mini. The right skill was given to 10 of 10 both times, and one for nothing to 0 and to 1 of 10. These cards and skills are short and clearly apart. With many alike skills it will do worse.
+- **What it costs:** one more call, on average about 480 tokens in and 14 out with those short cards. Every one of the 20 cards shared a word with some skill, so each was asked about.
 
 A skill is a folder with a `SKILL.md` in the [Agent Skills format](https://agentskills.io/specification): a name, a description that says when to use it, instructions,
 and perhaps scripts and reference files. This plan lets Wyrtloom collect skills, give a card the ones that fit, let agents search them, and improve them from how cards went.
@@ -315,6 +326,8 @@ forms apart, and you can turn it off for one skill.
 
 | Threat | Handling |
 |---|---|
+| A card or a skill's description talks the picker into a skill | Both are given as data, and it can only name skills that you accepted and that were offered. At worst a card gets advice that does not fit |
+| Picking sends cards to one more provider | Only if you name another model in its settings, which say what that model reads. Agents that can run commands are refused for it |
 | A skill misleads the agent | It was checked. The agent still has only its card's files and a sandbox without network, and a person merges |
 | A skill's text talks the checker into "fine" | It is given as data, must quote lines, and is asked about deeds and not for trust. Signs found by the host count even if the model says fine. **A clever one can still get through** |
 | A weak model as checker | *Check for me* needs a model that passed the test |

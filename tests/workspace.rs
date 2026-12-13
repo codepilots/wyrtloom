@@ -29,6 +29,7 @@ use wyrtloom_core::provider::{
 };
 use wyrtloom_core::logger::CallLogger;
 use wyrtloom_core::record::{Ending, Judgement};
+use wyrtloom_core::skill_picker::SkillPicker;
 use wyrtloom_core::skills::{SkillChange, SkillStore};
 use wyrtloom_core::steps::StepLimits;
 use wyrtloom_core::types::TaskId;
@@ -71,6 +72,7 @@ struct Rig {
     others: Vec<Model>,
     router: Option<Arc<dyn ModelRouter>>,
     skills: Option<Arc<dyn SkillStore>>,
+    skill_picker: Option<Arc<dyn SkillPicker>>,
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -105,6 +107,7 @@ fn rig(reply: impl Fn(&str) -> String + Send + Sync + 'static) -> Rig {
         others: vec![],
         router: None,
         skills: None,
+        skill_picker: None,
         dir,
     }
 }
@@ -131,6 +134,7 @@ impl Rig {
                 others: self.others.clone(),
                 router: self.router.clone(),
                 skills: self.skills.clone(),
+                skill_picker: self.skill_picker.clone(),
                 order: std::sync::Arc::new([]),
             },
             poll: Duration::from_millis(5),
@@ -1595,4 +1599,92 @@ fn a_card_that_goes_on_opens_the_same_version_again() {
     r.run_all();
     assert!(system(&r, 2).contains("opened these skills earlier in this task: greetings"));
     assert_eq!(r.get(id).question.unwrap().reason, "still");
+}
+
+// ── Skills that a plugin picks ──────────────────────────────────────────────
+
+fn picking(judge: &str) -> Option<Arc<dyn SkillPicker>> {
+    Some(Arc::new(wyrtloom_skill_picker::Picker::new(serde_json::json!({ "judge": judge }).as_object().unwrap())))
+}
+
+fn reasons(r: &Rig, id: TaskId) -> Vec<String> {
+    r.get(id).history.into_iter().filter_map(|h| h.reason).collect()
+}
+
+#[test]
+fn a_picked_skill_is_given_at_the_start_and_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = stepper(|n, last| match n {
+        0 => {
+            assert!(last.contains("How we word greetings") && last.contains("write a greeting"), "{last}");
+            r#"{"work":"a greeting","fits":["greetings"]}"#.into()
+        }
+        1 => r#"{"status":"blocked","reason":"which?"}"#.into(),
+        2 => uses(r#"{"tool":"write","path":"a","content":"Hail\n"}"#),
+        _ => FINISHED.into(),
+    });
+    let r = Rig { skills: Some(skill_store(dir.path())), skill_picker: picking(""), ..r };
+    let id = r.card("write a greeting", &["a"], &[]);
+    r.run_all();
+    assert!(system(&r, 1).contains("Say Hail") && !system(&r, 1).contains(r#"{"tool":"skills""#), "{}", system(&r, 1));
+    let question = r.get(id).question.unwrap().id;
+    r.board.answer(id, question, "human:a".into(), HumanResponse::FreeText("the first".into())).unwrap();
+    r.run_all();
+    // It went on without asking for a pick again.
+    assert!(system(&r, 2).contains("Say Hail"));
+    r.merge(id);
+    let notes = reasons(&r, id);
+    assert!(notes.iter().any(|n| n == "picked greetings: the task is about a greeting"), "{notes:?}");
+    let run = &r.board.records(1).unwrap()[0];
+    assert_eq!((run.picked, run.given.len(), run.offered.len(), run.tally.calls), (true, 1, 1, 3));
+}
+
+#[test]
+fn a_card_goes_on_without_a_pick_if_there_is_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = skill_store(dir.path());
+    let run = |prompt: &str, files: &[&str], reply: &'static str, chosen: bool| {
+        let r = stepper(move |_, last| if last.contains("\"skills\":[") { reply.into() } else { r#"{"status":"blocked","reason":"no"}"#.into() });
+        let r = Rig { skills: Some(store.clone()), skill_picker: picking(""), ..r };
+        let id = r.card(prompt, files, &[]);
+        if chosen {
+            r.board.choose_skills(id, "human:a".into(), Some(vec![])).unwrap();
+        }
+        r.run_all();
+        assert_eq!(r.get(id).question.as_ref().unwrap().reason, "no");
+        let calls = r.provider.seen.lock().unwrap().len();
+        (calls, system(&r, calls - 1), reasons(&r, id).join("; "))
+    };
+    // None fits, so the agent is not shown them again. It may still search.
+    let (calls, prompt, notes) = run("a greeting", &["a"], r#"{"work":"x","fits":[]}"#, false);
+    assert!(calls == 2 && !prompt.contains("How we word") && prompt.contains(r#"{"tool":"skills""#) && notes.contains("picked no skill"), "{notes}");
+    // No usable answer: as if there were no plugin for it.
+    let (calls, prompt, notes) = run("a greeting", &["a"], r#"{"work":"x","fits":["made-up"]}"#, false);
+    assert!(calls == 2 && prompt.contains("How we word") && notes.contains("no skill could be picked"), "{notes}");
+    // Nothing is asked if no words are shared, or a person decided.
+    assert_eq!(run("unrelated", &["a"], "", false).0, 1);
+    assert_eq!(run("a greeting", &["a"], "", true).0, 1);
+}
+
+#[test]
+fn another_model_can_pick_and_one_that_is_too_long_is_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = skill_store(dir.path());
+    let long = store.write(&format!("---\nname: invoices\ndescription: How we number invoices.\n---\n{}", "word ".repeat(9000)), "human:a".into()).unwrap();
+    store.accept("invoices", &long.checksum, "human:a".into(), false).unwrap();
+    let small = Arc::new(Scripted { reply: Box::new(|_| r#"{"work":"x","fits":["greetings","invoices"]}"#.into()), seen: Mutex::default() });
+    let judge = Model {
+        id: "small".into(),
+        provider: small.clone(),
+        profile: TaskProfile { model: "small".into(), ..TaskProfile::default_v01() },
+        steps: None,
+        order: Arc::new([]),
+    };
+    let r = stepper(|_, _| r#"{"status":"blocked","reason":"no"}"#.into());
+    let r = Rig { skills: Some(store), skill_picker: picking("small"), others: vec![judge], ..r };
+    let id = r.card("greetings for invoices", &["a"], &[]);
+    r.run_all();
+    assert_eq!((small.seen.lock().unwrap().len(), r.provider.seen.lock().unwrap().len()), (1, 1));
+    assert!(system(&r, 0).contains("Say Hail") && !system(&r, 0).contains("word word"));
+    assert!(reasons(&r, id).iter().any(|n| n.contains("without the skill invoices that was picked: it is too long")));
 }

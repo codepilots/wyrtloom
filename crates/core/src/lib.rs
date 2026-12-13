@@ -26,6 +26,7 @@ pub mod router;
 pub mod sandbox;
 pub mod security;
 pub mod settings;
+pub mod skill_picker;
 pub mod skills;
 pub mod steps;
 pub mod storage;

@@ -128,6 +128,7 @@ impl CoreContractVersions {
         m.insert("wyrtloom.check".into(),       SemVer::new(0, 1, 0));
         m.insert("wyrtloom.listener".into(),    SemVer::new(0, 1, 0));
         m.insert("wyrtloom.model_router".into(), SemVer::new(0, 1, 0));
+        m.insert("wyrtloom.skill_picker".into(), SemVer::new(0, 1, 0));
         m.insert("wyrtloom.skill_store".into(), SemVer::new(0, 1, 0));
         Self(m)
     }

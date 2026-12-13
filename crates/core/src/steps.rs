@@ -122,7 +122,7 @@ pub(crate) enum ToolCall {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SkillTools {
     None,
-    /// Open the other files of those that a person chose.
+    /// Open the other files of those that the card was given.
     Files,
     /// Find and open any that is in use.
     Find,
@@ -257,7 +257,7 @@ pub(crate) struct Desk {
 /// The skills that an agent may find or open.
 pub(crate) struct Shelf {
     pub store: Arc<dyn SkillStore>,
-    /// Those a person chose, in the versions the card has. If there are any, the agent may
+    /// Those a person chose or a plugin picked, in the versions the card has. If there are any, the agent may
     /// open their other files and nothing else.
     pub given: Vec<UsedSkill>,
     /// Those it opened by itself, in this run or before.
@@ -278,7 +278,7 @@ impl Shelf {
 
     fn find(&self, text: &str, project: &str, max: usize) -> Result<Value, Failure> {
         if !self.given.is_empty() {
-            return Err("a person chose the skills for this task, and you have them already".into());
+            return Err("the skills for this task were chosen before, and you have them already".into());
         }
         let shown = self.hits(text, project, MAX_HITS, max)?;
         if shown.is_empty() {
@@ -327,7 +327,7 @@ impl Shelf {
     fn open(&self, name: &str, path: Option<&str>, line: Option<usize>, project: &str, max: usize) -> Result<Value, Failure> {
         let given = self.given.iter().find(|s| s.name == name);
         if given.is_none() && !self.given.is_empty() {
-            return Err("this skill is not one of those that a person chose for this task".into());
+            return Err("this skill is not one of those that were chosen for this task".into());
         }
         let had = given.cloned().or_else(|| self.opened.borrow().iter().find(|s| s.name == name).cloned());
         if had.is_none() && self.opened.borrow().len() >= MAX_OPENED {

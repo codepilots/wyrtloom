@@ -791,6 +791,22 @@ mod tests {
     }
 
     #[test]
+    fn the_skill_picker_can_be_turned_on_here() {
+        let t = Trial::new(SHIPPED);
+        const PICKER: &str = "wyrtloom-skill-picker";
+        t.refused(json!({ "plugins": { PICKER: { "enabled": true, "settings": { "judge": "gone" } } } }), "'gone', which does not exist");
+        let on = json!({ "plugins": { PICKER: { "enabled": true } } });
+        match t.store.change(&change(on.clone())) {
+            Ok(_) => {}
+            Err(SettingsError::NeedsAgreement(_)) => drop(t.agree(on)),
+            Err(e) => panic!("{e:?}"),
+        }
+        let cfg = wyrtloom_config::from_str(&t.text()).unwrap();
+        assert!(cfg.plugins.iter().any(|p| p.manifest.name == PICKER && p.enabled));
+        plugins::could_boot(&cfg, &t.store.wiring(&cfg)).unwrap();
+    }
+
+    #[test]
     fn only_what_was_shown_is_agreed_to() {
         let t = Trial::new(SHIPPED);
         let auto = json!({ "sections": { "delegation": { "mode": "auto" } }, "agreed": ["something else"] });

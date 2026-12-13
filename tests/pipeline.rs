@@ -139,6 +139,7 @@ fn rig(
             hub: None,
             others: vec![],
             router: None,
+            skill_picker: None,
             skills: None,
             order: std::sync::Arc::new([]),
         },

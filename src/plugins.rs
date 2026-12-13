@@ -33,6 +33,7 @@ use wyrtloom_core::provider::LlmProvider;
 use wyrtloom_core::router::{Keeper, Router};
 use wyrtloom_core::sandbox::SandboxRuntime;
 use wyrtloom_core::security::{SecurityModule, SecurityPolicy};
+use wyrtloom_core::skill_picker::SkillPicker;
 use wyrtloom_core::skills::SkillStore;
 use wyrtloom_core::settings::{ModelsOffered, Settings as Described, Values};
 use wyrtloom_core::storage::validate_db_path;
@@ -112,6 +113,8 @@ pub struct Plugins {
     pub model_router: Option<Arc<dyn ModelRouter>>,
     /// Present when serving with the plugin enabled.
     pub skills: Option<Arc<dyn SkillStore>>,
+    /// Picks skills for cards that nobody chose any for, if one is enabled.
+    pub skill_picker: Option<Arc<dyn SkillPicker>>,
     /// Present when serving with a frontend enabled.
     pub frontend: Option<Arc<dyn Frontend>>,
     /// Held while serving: one worker per board, and one writer of the frontend's
@@ -148,6 +151,8 @@ enum Construct {
     #[cfg_attr(not(feature = "switchyard"), allow(dead_code))]
     ModelRouter(fn(&Values) -> Result<Arc<dyn ModelRouter>>),
     SkillStore(fn(&Values) -> Result<Arc<dyn SkillStore>>),
+    /// Starting it opens nothing.
+    SkillPicker(fn(&Values) -> Result<Arc<dyn SkillPicker>>),
 }
 
 impl Construct {
@@ -165,6 +170,7 @@ impl Construct {
             Construct::Bus(_) => "wyrtloom.bus",
             Construct::ModelRouter(_) => "wyrtloom.model_router",
             Construct::SkillStore(_) => "wyrtloom.skill_store",
+            Construct::SkillPicker(_) => "wyrtloom.skill_picker",
         }
     }
 
@@ -382,6 +388,15 @@ static CATALOG: &[Builtin] = &[
         },
         messages: Messages::default,
         construct: Construct::SkillStore(|values| Ok(Arc::new(wyrtloom_skills::Skills::open(values).map_err(|e| anyhow!(e))?))),
+    },
+    Builtin {
+        name: "wyrtloom-skill-picker",
+        version: (0, 1, 0),
+        class: PluginClass::Safe,
+        settings: wyrtloom_skill_picker::settings,
+        needs: |_, _| Ok(vec![]),
+        messages: Messages::default,
+        construct: Construct::SkillPicker(|values| Ok(Arc::new(wyrtloom_skill_picker::Picker::new(values)))),
     },
     Builtin {
         name: "wyrtloom-check-python",
@@ -604,6 +619,7 @@ fn verify<'a>(cfg: &'a Config, wiring: &Wiring) -> Result<(BootstrappedSystem, S
     }
     check_orders(&selected, wiring)?;
     model_router(&selected, wiring)?;
+    skill_picker(&selected, wiring)?;
     topics(cfg)?;
     // Locks and branches cannot hold an agent that has a terminal of its own.
     let runs_commands = selected.iter().any(|(b, _)| b.runs_commands(wiring));
@@ -674,20 +690,42 @@ fn model_router(selected: &Selected, wiring: &Wiring) -> Result<Option<Arc<dyn M
         "plugin '{name}' needs the name '{AUTO}' for itself; give the [[provider_choice]] '{AUTO}' another id"
     );
     for choice in router.picks().into_iter().chain(router.asks()) {
-        let section = match &choice {
-            None => &wiring.provider,
-            Some(id) => {
-                let found = wiring.choices.iter().find(|c| c.id == *id);
-                &found.with_context(|| format!("plugin '{name}' uses the model choice '{id}', which does not exist"))?.provider
-            }
-        };
-        ensure!(
-            !provider_named(selected, &section.name).is_some_and(|b| b.runs_commands(wiring)),
-            "plugin '{name}' may not use '{}', as it can run commands; only a person may choose that",
-            choice.as_deref().unwrap_or("the usual provider")
-        );
+        may_use(selected, wiring, name, &choice)?;
     }
     Ok(Some(router))
+}
+
+/// Whether the plugin `name` may have the model `choice` used for it.
+fn may_use(selected: &Selected, wiring: &Wiring, name: &str, choice: &Option<String>) -> Result<()> {
+    let section = match choice {
+        None => &wiring.provider,
+        Some(id) => {
+            let found = wiring.choices.iter().find(|c| c.id == *id);
+            &found.with_context(|| format!("plugin '{name}' uses the model choice '{id}', which does not exist"))?.provider
+        }
+    };
+    ensure!(
+        !provider_named(selected, &section.name).is_some_and(|b| b.runs_commands(wiring)),
+        "plugin '{name}' may not use '{}', as it can run commands; only a person may choose that",
+        choice.as_deref().unwrap_or("the usual provider")
+    );
+    Ok(())
+}
+
+/// The plugin that picks skills, if one is enabled. Without a store it has nothing to do,
+/// which is no reason not to start.
+fn skill_picker(selected: &Selected, wiring: &Wiring) -> Result<Option<Arc<dyn SkillPicker>>> {
+    let found = selected.iter().find_map(|(b, entry)| match &b.construct {
+        Construct::SkillPicker(open) => Some((b.name, open, entry)),
+        _ => None,
+    });
+    let Some((name, open, entry)) = found else { return Ok(None) };
+    let picker = open(&plugin_values(entry)?).with_context(|| format!("plugin '{name}' failed to start"))?;
+    // Otherwise it is the card's own, and those that run commands are not picked for.
+    if let choice @ Some(_) = picker.asks() {
+        may_use(selected, wiring, name, &choice)?;
+    }
+    Ok(Some(picker))
 }
 
 fn provider_named(selected: &Selected, name: &str) -> Option<&'static Builtin> {
@@ -884,6 +922,7 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
         bus,
         skills,
         model_router: model_router(&selected, wiring)?,
+        skill_picker: skill_picker(&selected, wiring)?,
         providers,
         kanban,
         logger: start(logger, wiring)?,
@@ -1520,6 +1559,23 @@ mod tests {
         let cfg = config(&on.replace("file_read_prefixes  = []", &format!("file_read_prefixes  = [\"{at}/from\"]")));
         verify(&cfg, &wiring(&cfg)).map(|_| ()).unwrap();
         assert!(!dir.exists(), "checking makes no files");
+    }
+
+    #[test]
+    fn skills_are_picked_by_a_model_that_exists_and_runs_no_commands() {
+        let entry = |judge: &str| format!("[[plugin]]\nname = \"wyrtloom-skill-picker\"\nversion = \"0.1.0\"\nclass = \"safe\"\nimplements = [{{ contract = \"wyrtloom.skill_picker\", version = \"0.1.0\" }}]\n[plugin.settings]\njudge = \"{judge}\"\n");
+        let cfg = config(&format!("{SHIPPED}\n{}", entry("")));
+        let (_, plugins) = boot(&cfg, &in_memory(&cfg)).unwrap();
+        assert_eq!(plugins.skill_picker.unwrap().asks(), None);
+        let cfg = config(&format!("{SHIPPED}\n{}", entry("gone")));
+        assert!(could_boot(&cfg, &in_memory(&cfg)).is_err_and(|e| format!("{e:#}").contains("'gone', which does not exist")));
+        let hermes = CHOICE.replace("ollama", "hermes").replace("127.0.0.1", "localhost");
+        let text = SHIPPED
+            .replace("enabled      = false\nname         = \"wyrtloom-provider-hermes\"", "name = \"wyrtloom-provider-hermes\"")
+            .replace("allow_shell = false", "allow_shell = true");
+        let id = config(&format!("{SHIPPED}\n{CHOICE}")).choices[0].id.clone();
+        let cfg = config(&format!("{text}\n{hermes}\n{}", entry(&id)));
+        assert_refused(&cfg, &in_memory(&cfg), "can run commands");
     }
 
     #[test]

@@ -29,6 +29,7 @@ use crate::model_router::{CardToRoute, ModelRouter, Pick, Turn, AUTO, MAX_QUESTI
 use crate::logger::{CallLog, CallLogger, CallOutcome, MAX_OUTPUT_BYTES};
 use crate::order::Place;
 use crate::profile::TaskProfile;
+use crate::skill_picker::{self, CardToEquip, SkillPick, SkillPicker};
 use crate::skills::{self, Loaded, SkillError, SkillStore};
 use crate::provider::{GenerationRequest, LlmProvider, Message, MessageRole, ProviderError};
 use crate::types::{ActorId, TaskId, Timestamp};
@@ -63,6 +64,8 @@ pub struct Pipeline {
     pub order: Arc<[Place]>,
     /// Picks one of `others` or the usual model for cards that choose [`AUTO`].
     pub router: Option<Arc<dyn ModelRouter>>,
+    /// Picks skills for cards that nobody chose any for.
+    pub skill_picker: Option<Arc<dyn SkillPicker>>,
     /// Where the skills are that a card chooses. `None`: there are none.
     pub skills: Option<Arc<dyn SkillStore>>,
 }
@@ -439,7 +442,7 @@ impl Pipeline {
             let question = match router.route(card, &replies) {
                 Ok(Turn::Ask(question)) => question,
                 Ok(Turn::Pick(pick)) if picks.contains(&pick.choice) => {
-                    let why: String = plain(&pick.why).replace(['\n', '\t'], " ").chars().take(MAX_WHY_CHARS).collect();
+                    let why = one_line(&pick.why);
                     let name = pick.choice.as_deref().unwrap_or("the usual provider");
                     if let Err(e) = self.kanban.note(task_id, self.agent_id.clone(), format!("picked {name}: {why}")) {
                         eprintln!("[wyrtloom] the picked model could not be noted: {e}");
@@ -493,9 +496,11 @@ impl Pipeline {
             steps: model.steps,
             checks: self.checks.clone(),
             hub: self.hub.clone(),
-            others: vec![],
+            // The skill picker may ask one of them.
+            others: self.others.clone(),
             order: model.order.clone(),
             router: None,
+            skill_picker: self.skill_picker.clone(),
             skills: self.skills.clone(),
         }
     }
@@ -522,9 +527,9 @@ impl Pipeline {
             }
         };
         run.pick = pick;
-        let skills = match self.skills_for(task_id, &mut run) {
+        let skills = match self.skills_for(task_id, title, user_prompt, &mut run) {
             Ok(skills) => skills,
-            Err(why) => return self.record_blocked(task_id, why),
+            Err(outcome) => return outcome,
         };
         // A board that cannot delegate has no depth, and its agents are not told of it.
         let may_split = self.delegation.filter(|d| {
@@ -554,7 +559,10 @@ impl Pipeline {
             system_prompt.push_str(&skills::prompt(&skills, skill_tools == SkillTools::Files));
         }
         if let Some((desk, shelf)) = desk.as_ref().and_then(|d| Some((d, d.shelf.as_ref()?))) {
-            system_prompt.push_str(&shelf.suggest(&format!("{title}\n{user_prompt}"), &desk.work.project));
+            // A plugin that has looked at them knows better than shared words.
+            if run.skill_pick.is_none() {
+                system_prompt.push_str(&shelf.suggest(&format!("{title}\n{user_prompt}"), &desk.work.project));
+            }
             run.offered = shelf.offered.borrow().clone();
         }
         // What it was shown then is not kept with the conversation.
@@ -698,26 +706,30 @@ impl Pipeline {
     }
 
     /// The skills for this run, which are noted in the card's history. A card that goes on
-    /// keeps the versions it had, unless others were chosen since.
-    fn skills_for(&self, task_id: TaskId, run: &mut Checkpoint) -> Result<Vec<Loaded>, String> {
+    /// keeps the versions it had, unless others were chosen since. `Err` is for a run that
+    /// has ended.
+    fn skills_for(&self, task_id: TaskId, title: &str, user_prompt: &str, run: &mut Checkpoint) -> Result<Vec<Loaded>, PipelineOutcome> {
+        let card = self.kanban.get(task_id).map_err(|e| self.record_blocked(task_id, e.to_string()))?;
+        let (files, project) = card.work.map_or((vec![], None), |w| (w.files, Some(w.project)));
+        let chosen = card.skills.is_some();
+        if chosen {
+            run.skill_pick = None;
+        } else if run.skill_pick.is_none() && run.tally.calls == 0 {
+            let card = CardToEquip { title: title.into(), prompt: user_prompt.into(), files };
+            run.skill_pick = self.pick_skills(task_id, &card, project.as_deref(), run)?;
+        }
+        let names = card.skills.or_else(|| run.skill_pick.as_ref().map(|p| p.skills.clone())).unwrap_or_default();
         let before = std::mem::take(&mut run.skills);
-        let card = self.kanban.get(task_id).map_err(|e| e.to_string())?;
-        let chosen = card.skills.unwrap_or_default();
-        if chosen.is_empty() {
+        if names.is_empty() {
             return Ok(vec![]);
         }
-        let note = |text: String| {
-            if let Err(e) = self.kanban.note(task_id, self.agent_id.clone(), text) {
-                eprintln!("[wyrtloom] the skills could not be noted: {e}");
-            }
-        };
+        let note = |text: String| self.note(task_id, text);
         if self.provider.has_own_skills() {
             note("without the chosen skills, as this agent has skills of its own".into());
             return Ok(vec![]);
         }
-        let project = card.work.map(|w| w.project);
         let (mut loaded, mut used) = (vec![], vec![]);
-        for name in &chosen {
+        for name in &names {
             let had = before.iter().find(|s| s.name == *name);
             let found = match &self.skills {
                 Some(store) => store.load(name, had.map(|s| s.checksum.as_str()), project.as_deref()),
@@ -734,15 +746,34 @@ impl Pipeline {
                     note(format!("goes on without the skill {}: {e}", plain(name)));
                     used.push(had.clone());
                 }
-                (Err(e), None) => return Err(format!("the skill '{}' that was chosen for this card cannot be used: {e}", plain(name))),
+                (Err(e), None) if chosen => {
+                    let why = format!("the skill '{}' that was chosen for this card cannot be used: {e}", plain(name));
+                    return Err(self.record_blocked(task_id, why));
+                }
+                // Nobody asked for it, so the card can do without.
+                (Err(e), None) => {
+                    note(format!("without the skill {} that was picked: {e}", plain(name)));
+                    run.skill_pick.iter_mut().for_each(|p| p.skills.retain(|s| s != name));
+                }
             }
         }
-        let size: u32 = loaded.iter().map(|s: &Loaded| skills::tokens(&s.instructions)).sum();
         let most = self.steps.map_or(MAX_SKILL_TOKENS, |s| s.for_skills());
-        if size > most {
-            return Err(format!(
-                "the chosen skills are too long for this model: about {size} tokens, and {most} fit. Choose fewer, or another model"
-            ));
+        loop {
+            let size: u32 = loaded.iter().map(|s: &Loaded| skills::tokens(&s.instructions)).sum();
+            if size <= most {
+                break;
+            }
+            if chosen {
+                let why = format!(
+                    "the chosen skills are too long for this model: about {size} tokens, and {most} fit. Choose fewer, or another model"
+                );
+                return Err(self.record_blocked(task_id, why));
+            }
+            // Whole, as half of its rules may say the opposite. The best one comes first.
+            let Some(left_out) = loaded.pop() else { break };
+            note(format!("without the skill {} that was picked: it is too long for this model", plain(&left_out.used.name)));
+            used.retain(|s| *s != left_out.used);
+            run.skill_pick.iter_mut().for_each(|p| p.skills.retain(|s| *s != left_out.used.name));
         }
         if used != before {
             let names: Vec<_> =
@@ -755,13 +786,76 @@ impl Pipeline {
         Ok(loaded)
     }
 
+    /// Add to the card's history. Failing costs only the note.
+    fn note(&self, task_id: TaskId, text: String) {
+        if let Err(e) = self.kanban.note(task_id, self.agent_id.clone(), text) {
+            eprintln!("[wyrtloom] task {task_id}: a note could not be kept: {e}");
+        }
+    }
+
+    /// Have the plugin for it pick skills for a card that nobody chose any for. `None` if it
+    /// did not: the agent may then look by itself. `Err` is for a run that has ended.
+    fn pick_skills(
+        &self,
+        task_id: TaskId,
+        card: &CardToEquip,
+        project: Option<&str>,
+        run: &mut Checkpoint,
+    ) -> Result<Option<SkillPick>, PipelineOutcome> {
+        let (Some(picker), Some(store)) = (&self.skill_picker, &self.skills) else { return Ok(None) };
+        if self.provider.has_own_skills() {
+            return Ok(None);
+        }
+        let hits = match store.search(&format!("{}\n{}", card.title, card.prompt), project, skill_picker::MAX_OFFERED) {
+            Ok(hits) if !hits.is_empty() => hits,
+            Ok(_) => return Ok(None),
+            Err(e) => {
+                eprintln!("[wyrtloom] task {task_id}: no skill is picked: {e}");
+                return Ok(None);
+            }
+        };
+        run.offered = hits.iter().map(|h| h.used.clone()).collect();
+        let failed = |why: &str| {
+            self.note(task_id, format!("no skill could be picked: {}", one_line(why)));
+            Ok(None)
+        };
+        let mut replies = vec![];
+        loop {
+            let question = match picker.pick(card, &hits, &replies) {
+                Ok(skill_picker::Turn::Ask(question)) => question,
+                Ok(skill_picker::Turn::Pick(pick)) => {
+                    let known = |name: &String| hits.iter().any(|h| h.used.name == *name);
+                    let twice = pick.skills.iter().enumerate().any(|(n, s)| pick.skills[..n].contains(s));
+                    if pick.skills.len() > skill_picker::MAX_PICKED || twice || !pick.skills.iter().all(known) {
+                        return failed("the plugin picked what it was not offered, or too much");
+                    }
+                    let why = one_line(&pick.why);
+                    let what = if pick.skills.is_empty() { "no skill".into() } else { pick.skills.join(", ") };
+                    self.note(task_id, format!("picked {what}: {why}"));
+                    return Ok(Some(SkillPick { why, ..pick }));
+                }
+                Err(e) => return failed(&e.to_string()),
+            };
+            let Some(judge) = self.model(&picker.asks()) else { return failed("the model to ask is not set up") };
+            if replies.len() >= skill_picker::MAX_QUESTIONS {
+                return failed("the plugin asked too much");
+            }
+            self.unless_stopped(task_id, run)?;
+            if let Err(e) = self.charge(task_id) {
+                return Err(self.record_blocked(task_id, e.to_string()));
+            }
+            replies.push(judge.generate(task_id, &question.messages, question.max_output_tokens, &question.schema));
+            self.unless_stopped(task_id, run)?;
+        }
+    }
+
     /// What the card's agent may do with skills. Those that bring their own get none, and
     /// nor does a card that a person wants to run without.
     fn shelf(&self, task_id: TaskId, desk: &Desk, run: &Checkpoint, given: &[Loaded]) -> Option<Shelf> {
         let store = self.skills.as_ref().filter(|_| self.steps.is_some() && !self.provider.has_own_skills())?;
         let wanted = match self.kanban.get(task_id).ok()?.skills {
-            Some(_) => given.iter().any(|s| !s.files.is_empty()),
-            None => match store.list() {
+            chosen if chosen.is_some() || !given.is_empty() => given.iter().any(|s| !s.files.is_empty()),
+            _ => match store.list() {
                 Ok(skills) => skills.iter().any(|s| s.in_use(Some(&desk.work.project))),
                 Err(e) => {
                     eprintln!("[wyrtloom] task {task_id}: runs without skills: {e}");
@@ -1462,6 +1556,11 @@ impl Pipeline {
             .ok();
         PipelineOutcome::Blocked { task_id, reason }
     }
+}
+
+/// A model's reason, fit for a card's history.
+fn one_line(why: &str) -> String {
+    plain(why).replace(['\n', '\t'], " ").chars().take(MAX_WHY_CHARS).collect()
 }
 
 #[cfg(test)]

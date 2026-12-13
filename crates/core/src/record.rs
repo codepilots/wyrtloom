@@ -58,8 +58,11 @@ pub struct RunRecord {
     pub project: Option<String>,
     pub ending: Ending,
     pub at: Timestamp,
-    /// Skills it was given at the start, as a person chose.
+    /// Skills it was given at the start.
     pub given: Vec<UsedSkill>,
+    /// Whether a plugin picked those, and not a person.
+    #[serde(default)]
+    pub picked: bool,
     /// Skills its agent opened by itself.
     pub opened: Vec<UsedSkill>,
     /// Skills its agent was shown, whether it opened them or not.
@@ -115,7 +118,7 @@ pub struct VersionRecord {
 pub struct SkillRecord {
     /// By checksum, the one used last first.
     pub versions: Vec<VersionRecord>,
-    /// Runs whose agent was shown it and did not open it.
+    /// Runs that it was offered for, to the agent or a picker, and not used in.
     pub passed_over: u32,
     /// Runs without any skill, to compare with.
     pub without: Counts,
@@ -158,6 +161,7 @@ mod tests {
             ending,
             at: Timestamp::now(),
             given: vec![],
+            picked: false,
             opened: opened.to_vec(),
             offered: vec![used("a", "2")],
             tally: Tally { guided, ..Default::default() },

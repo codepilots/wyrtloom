@@ -34,7 +34,7 @@ each component documents itself in its own repo (linked below).
 - **[workspaces.md](workspaces.md)** — choosing a plugin for each project's files: Git or plain folders. Repositories from an address are not built yet
 - **[choosing-models.md](choosing-models.md)** — picking a model first, and which provider pays for it in which order
 - **[routing.md](routing.md)** — letting a plugin pick the model for a card
-- **[skills.md](skills.md)** — plan, not built: collecting skills, giving cards the ones that fit, and improving them
+- **[skills.md](skills.md)** — skills for agents: keeping them and giving cards the ones that fit is built; collecting and improving them is a plan
 - **[agent-loop.md](agent-loop.md)** — several tools in one run: how agents look around, change files and correct themselves
 - **[checks.md](checks.md)** — running and judging a project's tests, and recording the result, for Python so far, with the
   [research behind it](checks-research.md)
@@ -80,6 +80,7 @@ Per the one-repo-per-implementation rule, each plugin and the dashboard document
 | Notifications | `wyrtloom-notify-webhook` | in the folder beside this one, not published yet |
 | Model picker | `wyrtloom-router-switchyard` | [routing.md](routing.md) and its README; not published yet |
 | Skills | `wyrtloom-skills` | [skills.md](skills.md) and its README; not published yet |
+| Skill picker | `wyrtloom-skill-picker` | [skills.md](skills.md) and its README; not published yet |
 | Journal | `wyrtloom-journal` | in the folder beside this one, not published yet |
 
 In-tree v0.1 plugins (Ollama provider, SQLite kanban/logger, wasmtime sandbox, tokio bus, CLI

@@ -1,5 +1,6 @@
 use crate::model_router::Pick;
 use crate::record::{RunRecord, Tally};
+use crate::skill_picker::SkillPick;
 use crate::skills::UsedSkill;
 use crate::check::Checked;
 use crate::escalation::HumanResponse;
@@ -328,6 +329,9 @@ pub struct Checkpoint {
     /// The skills it was given, so that the card goes on with the same versions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<UsedSkill>,
+    /// What a plugin picked, if nobody chose, so that it is not asked again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_pick: Option<SkillPick>,
     /// The skills its agent opened by itself. It gets the same versions again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub opened: Vec<UsedSkill>,
@@ -357,6 +361,7 @@ impl Checkpoint {
             sent_back: 0,
             pick: None,
             skills: vec![],
+            skill_pick: None,
             opened: vec![],
             offered: vec![],
             tally: Tally::default(),

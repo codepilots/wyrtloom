@@ -163,6 +163,15 @@ fn serve(
     if let Some(picked) = &picked {
         println!("[boot] cards may choose {AUTO}: it {}", picked.model);
     }
+    if let Some(picker) = &plugins.skill_picker {
+        match &plugins.skills {
+            Some(_) => {
+                let asked = picker.asks().map_or("the model that runs it".into(), |m| m);
+                println!("[boot] skills are picked for cards that nobody chose any for, by asking {asked}");
+            }
+            None => println!("[boot] no skills are picked, as skills are turned off"),
+        }
+    }
     match delegation {
         None => println!("[boot] agents may not split their cards"),
         Some(d) => {
@@ -234,6 +243,7 @@ fn serve(
             provider: usual.provider.clone(),
             others: others.to_vec(),
             router: plugins.model_router.clone(),
+            skill_picker: plugins.skill_picker.clone(),
             skills: plugins.skills.clone(),
             order: usual.order.clone(),
             hub: hub.clone(),
@@ -346,6 +356,7 @@ fn demo(plugins: Plugins) -> anyhow::Result<()> {
         checks: None,
         hub: None,
         router: None,
+        skill_picker: None,
         skills: None,
         others: vec![],
         order: Arc::new([]),

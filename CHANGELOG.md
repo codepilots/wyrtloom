@@ -2,6 +2,15 @@
 
 ---
 
+## A plugin can pick the skills (2026-12-13)
+
+- **Cards that nobody chose skills for can have them picked,** at most two, by one short question to a model. New contract `wyrtloom.skill_picker`, described in `docs/skills.md`.
+- **New plugin `wyrtloom-skill-picker`.** It is off until you turn it on in Settings, and does nothing without `wyrtloom-skills`.
+- `Checkpoint::skill_pick`, and `RunRecord::picked`, which tells picked skills from those a person chose.
+- **Building now needs `../wyrtloom-skill-picker`** beside this repo.
+
+---
+
 ## Agents find skills, and the board keeps a record (2026-12-13)
 
 - **An agent that works on files can find and open skills by itself,** unless you chose some for the card or wanted none. New tools `skills` and `skill`, and a list of up to five that share words with the task.
