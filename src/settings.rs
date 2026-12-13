@@ -7,11 +7,12 @@ use std::sync::{Arc, Mutex};
 use anyhow::{anyhow, ensure, Result};
 use serde_json::Value;
 use wyrtloom_config::sections::{self, plugin_values, SECTIONS};
-use wyrtloom_config::{Config, PluginEntry, SecuritySection};
+use wyrtloom_config::{Config, PluginEntry, ProviderChoice, ProviderSection, SecuritySection};
+use wyrtloom_core::check;
 use wyrtloom_core::bus::MessageBus;
 use wyrtloom_core::messages::{self, in_words as version, listening, Allowed, Listen, ListenInfo, Listening};
 use wyrtloom_core::plugin::Capability;
-use wyrtloom_core::settings::{Change, Group, Overview, PluginGroup, SettingsError, SettingsStore, Values};
+use wyrtloom_core::settings::{Change, Group, ModelChoice, ModelsOffered, Overview, PluginGroup, SettingsError, SettingsStore, Values};
 use wyrtloom_core::workspace::{mark_invisible, Workspace};
 
 use crate::plugins::{self, allows, catalog, needs, policy_of, Known, Mode, Wiring};
@@ -105,6 +106,15 @@ impl SettingsStore for HostSettings {
         Ok(Overview {
             sections: sections.collect(),
             plugins: plugins.collect(),
+            choices: (cfg.choices.iter())
+                .map(|c| ModelChoice {
+                    id: c.id.clone(),
+                    provider: c.provider.name.clone(),
+                    address: without_credentials(&c.provider.base_url),
+                    model: c.provider.model.clone(),
+                    context_tokens: c.provider.context_tokens,
+                })
+                .collect(),
             publishes: messages::core().publishes.iter().map(Into::into).collect(),
             // Projects are changed while the host runs.
             restart_needed: Config { projects: vec![], ..cfg.clone() }
@@ -124,6 +134,12 @@ impl SettingsStore for HostSettings {
                 .map_err(|_| SettingsError::Failed("the config could not be saved".into()))?;
         }
         Ok(planned.done)
+    }
+
+    fn models_at(&self, address: &str) -> Result<Vec<ModelsOffered>, SettingsError> {
+        let (_, cfg) = self.load()?;
+        plain_address(address).map_err(refused)?;
+        Ok(plugins::models_at(&cfg, &self.wiring(&cfg), address.trim()))
     }
 
     fn can_prepare(&self) -> bool {
@@ -147,10 +163,13 @@ pub fn prepare(path: &str, project: &str) -> Result<String> {
     let cfg = crate::load_config(path)?;
     let checkers = plugins::checkers(&cfg, &Wiring::from_env(&cfg, path.into(), Mode::Serve))?;
     ensure!(!checkers.is_empty(), "no [[plugin]] that provides wyrtloom.check is enabled");
-    let workspace = wyrtloom_workspace_git::GitWorkspace::open(&cfg.projects).map_err(|e| anyhow!(e))?;
+    let workspace = plugins::workspace(&cfg, &Wiring::from_env(&cfg, path.into(), Mode::Serve))?;
+    let workspace = workspace.ok_or_else(|| anyhow!("no [[plugin]] that provides wyrtloom.workspace is enabled"))?;
     let copy = std::env::temp_dir().join(format!("wyrtloom-prepare-{}", uuid::Uuid::new_v4()));
     let prepared = workspace.export_merged(project, &copy).map_err(anyhow::Error::from).and_then(|()| {
-        let each = checkers.iter().map(|c| Ok(format!("{}: {}", c.language(), c.prepare(project, &copy)?)));
+        let fitting = check::fitting(&checkers, &check::files_below(&copy)?);
+        ensure!(!fitting.is_empty(), "there is no checker for this kind of project");
+        let each = fitting.iter().map(|c| Ok(format!("{}: {}", c.language(), c.prepare(project, &copy)?)));
         Ok(each.collect::<Result<Vec<_>>>()?.join("\n"))
     });
     let _ = std::fs::remove_dir_all(&copy);
@@ -192,9 +211,11 @@ fn plan(text: &str, old: &Config, change: &Change, wiring: impl Fn(&Config) -> W
         }
     }
 
+    change_choices(old, &catalog, change, &mut plugins, &mut p)?;
+
     // What the plugins need depends on the sections.
     let with_sections = wyrtloom_config::from_str(&p.text)?;
-    let wiring_now = wiring(&with_sections);
+    let (wiring_was, wiring_now) = (wiring(old), wiring(&with_sections));
     let mut security = old.security.clone();
     let mut freed = vec![];
     for (name, change) in &plugins {
@@ -216,20 +237,31 @@ fn plan(text: &str, old: &Config, change: &Change, wiring: impl Fn(&Config) -> W
         entry.enabled = change.enabled.unwrap_or(was.enabled);
         if entry.enabled != was.enabled {
             let needs = needs(&was, &wiring_now);
-            if let Some(why) = locked(old, known, &was, &needs) {
+            if let Some(why) = locked(&with_sections, known, &was, &needs) {
                 return Err(anyhow!("{name}: {why}"));
             }
             p.done.push(format!("turned {name} {}", if entry.enabled { "on" } else { "off" }));
         }
         change_listeners(known, &was, &mut entry, &change.listens, &mut p)?;
-        if entry.enabled && !was.enabled {
+        let turned_on = entry.enabled && !was.enabled;
+        if turned_on {
             for right in &known.messages.uses {
                 p.questions.insert(format!("Let {name} {}.", right.in_words()));
             }
             // All that was asked, and nothing from an earlier version.
             entry.may = known.messages.uses.clone();
-            for need in needs(&entry, &wiring_now)? {
-                p.questions.insert(format!("Let {name} {}.", in_words(&need)));
+        }
+        if entry.enabled {
+            // Its settings, or the choices, may name other places than before.
+            let before = if turned_on { vec![] } else { needs(&was, &wiring_was)? };
+            let now = needs(&entry, &wiring_now)?;
+            // What an entry for a provider names beforehand is only an example.
+            let is_example = |_: &Capability| turned_on && known.provider.is_some();
+            entry.manifest.capabilities.retain(|c| now.contains(c) || !(before.contains(c) || is_example(c)));
+            for need in now {
+                if !before.contains(&need) {
+                    p.questions.insert(format!("Let {name} {}.", in_words(&need)));
+                }
                 if !allows(policy_of(&entry.manifest.capabilities), &need) {
                     entry.manifest.capabilities.push(need.clone());
                 }
@@ -271,6 +303,65 @@ fn plan(text: &str, old: &Config, change: &Change, wiring: impl Fn(&Config) -> W
         plugins::could_boot(&new, &wiring(&new))?;
     }
     Ok(p)
+}
+
+/// The host of an address that holds nothing secret.
+fn plain_address(address: &str) -> Result<String> {
+    let parsed = url::Url::parse(address.trim()).map_err(|_| anyhow!("that is not an address"))?;
+    ensure!(
+        parsed.username().is_empty() && parsed.password().is_none() && parsed.query().is_none() && parsed.fragment().is_none(),
+        "the address must not have a password, a '?' or a '#' in it"
+    );
+    parsed.host_str().map(String::from).ok_or_else(|| anyhow!("the address names no computer"))
+}
+
+/// Add and drop models that cards can choose, and turn the plugins for them on and off.
+fn change_choices(
+    old: &Config,
+    catalog: &[Known],
+    change: &Change,
+    plugins: &mut std::collections::BTreeMap<String, wyrtloom_core::settings::PluginChange>,
+    p: &mut Planned,
+) -> Result<()> {
+    let mut choices = old.choices.clone();
+    for id in &change.drop_choices {
+        ensure!(choices.iter().any(|c| c.id == *id), "there is no choice '{id}'");
+        choices.retain(|c| c.id != *id);
+        p.done.push(format!("took the model choice '{id}' away"));
+    }
+    for new in &change.add_choices {
+        let host = plain_address(&new.address)?;
+        ensure!(catalog.iter().any(|k| k.provider == Some(&new.provider)), "there is no provider '{}'", new.provider);
+        choices.push(ProviderChoice {
+            id: new.id.clone(),
+            provider: ProviderSection {
+                name: new.provider.clone(),
+                base_url: new.address.trim().into(),
+                model: new.model.clone(),
+                context_tokens: new.context_tokens,
+            },
+        });
+        p.questions.insert(format!("Send cards that choose '{}', with their files, to {} at {host}.", new.id, new.model));
+        p.done.push(format!("let cards choose '{}': {} at {}", new.id, new.model, new.address.trim()));
+    }
+    if choices == old.choices {
+        return Ok(());
+    }
+    p.text = sections::with_choices(&p.text, &choices)?;
+    let new = wyrtloom_config::from_str(&p.text)?;
+    let names = |cfg: &Config, name: &str| cfg.provider.name == name || cfg.choices.iter().any(|c| c.provider.name == name);
+    for known in catalog {
+        let Some(name) = known.provider else { continue };
+        let is_on = entry_of(old, known).enabled;
+        // One that nothing names must be off.
+        if names(old, name) || names(&new, name) {
+            let change = plugins.entry(known.entry.manifest.name.clone()).or_default();
+            if is_on != names(&new, name) {
+                change.enabled = Some(!is_on);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Let the plugin listen as `changes` say, and otherwise to all it wants when it is turned
@@ -341,6 +432,10 @@ fn turn_on_one(
     }
     match candidates[..] {
         [only] => changes.entry(only.clone()).or_default().enabled = Some(true),
+        // The one that projects use unless they name another. The person sees which.
+        _ if candidates.iter().any(|n| *n == plugins::GIT) => {
+            changes.entry(plugins::GIT.into()).or_default().enabled = Some(true);
+        }
         _ => return Err(anyhow!("first turn on a plugin that provides {contract}")),
     }
     Ok(())
@@ -362,7 +457,9 @@ fn locked(cfg: &Config, known: &Known, entry: &PluginEntry, needs: &Result<Vec<C
         return if known.contract == "wyrtloom.frontend" {
             Some("This is the page you are looking at.".into())
         } else {
-            known.is_required().then(|| "Wyrtloom cannot run without it.".into())
+            // A provider is only needed by what names it.
+            let named = |name: &str| cfg.provider.name == name || cfg.choices.iter().any(|c| c.provider.name == name);
+            (known.is_required() && known.provider.is_none_or(named)).then(|| "Wyrtloom cannot run without it.".into())
         };
     }
     if known.is_exclusive() && provides(cfg, known.contract) {
@@ -476,7 +573,10 @@ mod tests {
         fn agree(&self, v: Value) -> Vec<String> {
             let mut change = change(v);
             let before = self.text();
-            let Err(SettingsError::NeedsAgreement(asked)) = self.store.change(&change) else { panic!("not asked") };
+            let asked = match self.store.change(&change) {
+                Err(SettingsError::NeedsAgreement(asked)) => asked,
+                other => panic!("not asked: {other:?}"),
+            };
             assert_eq!(self.text(), before, "nothing may change before a yes");
             change.agreed = asked.clone();
             self.store.change(&change).unwrap();
@@ -517,6 +617,100 @@ mod tests {
         assert_eq!(t.agree(off), ["Do without the answer of wyrtloom-check-python to work.finished. Runs the project's tests on the work."]);
         let cfg = wyrtloom_config::from_str(&t.text()).unwrap();
         assert!(!cfg.security.allow_sandboxed_run && cfg.security.allow_git);
+    }
+
+    /// Answers every request like Ollama's list of models.
+    fn model_server() -> String {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in server.incoming().flatten() {
+                let mut request = [0; 2048];
+                let n = stream.read(&mut request).unwrap_or(0);
+                let is_ollama = String::from_utf8_lossy(&request[..n]).starts_with("GET /api/tags ");
+                let body = r#"{"models":[{"name":"small:1b","details":{"context_length":32768}},{"name":"odd\u202e"}]}"#;
+                let status = if is_ollama { "200 OK" } else { "404 Not Found" };
+                let _ = write!(stream, "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn models_are_found_at_an_address_and_offered_to_cards() {
+        let t = Trial::new(SHIPPED);
+        let address = model_server();
+        let offers = t.store.models_at(&address).unwrap();
+        assert_eq!((offers[0].provider.as_str(), offers[0].models.len()), ("ollama", 1), "{offers:?}");
+        assert_eq!((offers[0].models[0].id.as_str(), offers[0].models[0].context_tokens), ("small:1b", Some(8192)));
+        assert!(offers[1..].iter().all(|o| o.models.is_empty() && o.why.is_some()), "{offers:?}");
+        let hermes = offers.iter().find(|o| o.provider == "hermes").unwrap();
+        assert!(hermes.why.as_ref().unwrap().contains("config file"));
+        for bad in ["http://me:pw@localhost:1", "nonsense", "http://localhost:1/?key=x"] {
+            assert!(matches!(t.store.models_at(bad), Err(SettingsError::Refused(_))), "{bad}");
+        }
+        // Only this computer, or encrypted.
+        assert!(t.store.models_at("http://192.0.2.1").unwrap().iter().all(|o| o.models.is_empty()));
+
+        let add = |id: &str, provider: &str, address: &str| {
+            json!({ "add_choices": [{ "id": id, "provider": provider, "address": address, "model": "small:1b", "context_tokens": 8192 }] })
+        };
+        // The shipped config only allows "localhost".
+        let asked = t.agree(add("small", "ollama", &address));
+        assert_eq!(asked, [
+            "Let plugin-provider-ollama connect to 127.0.0.1, or listen there.",
+            "Send cards that choose 'small', with their files, to small:1b at 127.0.0.1.",
+        ]);
+        // Nothing is allowed that it does not need.
+        assert_eq!(t.agree(add("near", "nous", &address)), [
+            "Let wyrtloom-provider-nous connect to 127.0.0.1, or listen there.",
+            "Send cards that choose 'near', with their files, to small:1b at 127.0.0.1.",
+        ]);
+        t.store.change(&change(json!({ "drop_choices": ["near"] }))).unwrap();
+        // Another provider is turned on for it, and off again without it.
+        let nous = "https://inference-api.nousresearch.com/v1";
+        assert_eq!(t.agree(add("big", "nous", nous)).len(), 2);
+        let cfg = wyrtloom_config::from_str(&t.text()).unwrap();
+        let on = |cfg: &Config, name: &str| cfg.plugins.iter().any(|p| p.enabled && p.manifest.name == name);
+        assert!(on(&cfg, "wyrtloom-provider-nous") && cfg.choices.len() == 2);
+        assert_eq!(t.store.overview().unwrap().choices[1].address, nous);
+        plugins::could_boot(&cfg, &t.store.wiring(&cfg)).unwrap();
+        let done = t.store.change(&change(json!({ "drop_choices": ["big", "small"] }))).unwrap();
+        assert!(done.iter().any(|d| d.contains("turned wyrtloom-provider-nous off")), "{done:?}");
+        let cfg = wyrtloom_config::from_str(&t.text()).unwrap();
+        assert!(!on(&cfg, "wyrtloom-provider-nous") && on(&cfg, "plugin-provider-ollama") && cfg.choices.is_empty());
+        assert!(t.text().contains("# [[provider_choice]]"), "comments are kept");
+
+        t.refused(add("a b", "ollama", &address), "needs an id");
+        t.refused(add("x", "other", &address), "no provider");
+        t.refused(add("x", "ollama", "http://me:pw@localhost:1"), "password");
+        t.refused(add("x", "ollama", "http://192.0.2.1"), "not allowed");
+        t.refused(add("x", "hermes", "http://localhost:8642/v1"), "config file");
+        t.refused(json!({ "drop_choices": ["none"] }), "no choice");
+    }
+
+    #[test]
+    fn folders_for_projects_are_asked_about() {
+        let t = Trial::new(SHIPPED);
+        const FILES: &str = "wyrtloom-workspace-files";
+        let folders = |list: Value| json!({ "plugins": { FILES: { "enabled": true, "settings": { "folders": list } } } });
+        let asked = t.agree(folders(json!(["/home/you/notes"])));
+        assert_eq!(asked, [
+            format!("Let {FILES} read files in /home/you/notes."),
+            format!("Let {FILES} write files in ./workspace-files."),
+            format!("Let {FILES} write files in /home/you/notes."),
+        ]);
+        // Another one is asked about by itself, and what is taken off is no longer allowed.
+        assert_eq!(t.agree(folders(json!(["/srv/texts"]))).len(), 2);
+        let cfg = wyrtloom_config::from_str(&t.text()).unwrap();
+        let entry = cfg.plugins.iter().find(|p| p.manifest.name == FILES).unwrap();
+        let declared = format!("{:?}", entry.manifest.capabilities);
+        assert!(declared.contains("/srv/texts") && !declared.contains("/home/you/notes"), "{declared}");
+        plugins::could_boot(&cfg, &t.store.wiring(&cfg)).unwrap();
+        t.refused(folders(json!(["relative"])), "full path");
+        t.refused(folders(json!(["/"])), "full path");
+        t.refused(json!({ "plugins": { FILES: { "settings": { "store": "/etc" } } } }), "config file");
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! it to frontends as JSON Schema. See `docs/settings.md`.
 
 use crate::messages::{ListenInfo, Listening, TopicInfo};
+use crate::provider::ModelDescriptor;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -209,6 +210,8 @@ pub struct Overview {
     /// The core's own, by table in the config.
     pub sections: Vec<Group>,
     pub plugins: Vec<PluginGroup>,
+    /// Models that a card can be given to instead of the usual one.
+    pub choices: Vec<ModelChoice>,
     /// What the core publishes to plugins.
     pub publishes: Vec<TopicInfo>,
     /// Whether the config differs from what the host runs with.
@@ -239,12 +242,39 @@ pub struct PluginGroup {
     pub locked: Option<String>,
 }
 
+/// A model that cards can choose.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelChoice {
+    /// What cards name it by.
+    pub id: String,
+    /// The provider's name, such as `ollama`.
+    pub provider: String,
+    pub address: String,
+    pub model: String,
+    pub context_tokens: u32,
+}
+
+/// What one provider has at an address.
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelsOffered {
+    /// Its name in a [`ModelChoice`].
+    pub provider: String,
+    pub title: String,
+    pub models: Vec<ModelDescriptor>,
+    /// Why there are none.
+    pub why: Option<String>,
+}
+
 /// What a person wants changed. Only what is named changes.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Change {
     pub sections: BTreeMap<String, Values>,
     pub plugins: BTreeMap<String, PluginChange>,
+    pub add_choices: Vec<ModelChoice>,
+    /// By id.
+    pub drop_choices: Vec<String>,
     /// The questions that were shown and answered with yes, word for word.
     pub agreed: Vec<String>,
 }
@@ -276,6 +306,11 @@ pub trait SettingsStore: Send + Sync {
     /// Write `change` to the config, for the next start. All of it or nothing. The result
     /// is a config that the host can start with. Returns what was done, in words.
     fn change(&self, change: &Change) -> Result<Vec<String>, SettingsError>;
+
+    /// What each provider has at an address. It is asked there and then.
+    fn models_at(&self, _address: &str) -> Result<Vec<ModelsOffered>, SettingsError> {
+        Err(SettingsError::Refused("this host cannot look for models".into()))
+    }
 
     /// Whether [`prepare`](Self::prepare) is of use.
     fn can_prepare(&self) -> bool {

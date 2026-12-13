@@ -89,15 +89,17 @@ parallel = 1
 # Git repositories that cards may work on. Each card gets a branch of its own, and
 # approved work goes to the branch wyrtloom/main; yours are never changed. An Admin
 # can do all of this on the dashboard's Projects page. To do it here:
-#   1. uncomment and fill in an entry for each repository
-#   2. [security]: allow_git = true
-#   3. enable wyrtloom-workspace-git below
-# Files on a card are sent to the provider. See docs/git-and-locks.md.
+#   1. enable a plugin for their files below: wyrtloom-workspace-git, with [security]
+#      allow_git = true, or wyrtloom-workspace-files for folders without Git
+#   2. add projects on the dashboard, or uncomment and fill in an entry for each
+# Files on a card are sent to the provider. One that cannot be used is switched off, and
+# the rest goes on. See docs/workspaces.md.
 #
 # [[project]]
-# name = "example"
-# path = "/home/you/example"   # the repository's top folder
-# base = "main"                # the branch that work starts from
+# name      = "example"
+# path      = "/home/you/example"          # the repository's top folder
+# workspace = "wyrtloom-workspace-git"     # this one, if left out
+# settings  = { base = "main" }            # the branch that work starts from
 
 # ── Plugins ─────────────────────────────────────────────────────────────────
 # The host loads exactly the plugins enabled here, from those compiled into it.
@@ -162,10 +164,23 @@ capabilities = [{ kind = "network", target = "localhost" }, { kind = "shell" }]
 [[plugin]]
 enabled      = false
 name         = "wyrtloom-workspace-git"
-version      = "0.1.0"
+version      = "0.2.0"
 class        = "unsafe"
-implements   = [{ contract = "wyrtloom.workspace", version = "0.1.0" }]
+implements   = [{ contract = "wyrtloom.workspace", version = "0.2.0" }]
 capabilities = [{ kind = "git" }]
+
+# Projects in folders without Git, such as notes. For each of its folders it also needs
+# file_read and file_write here, and [security] must allow them; the Settings page does
+# both. See the plugin's README.
+[[plugin]]
+enabled      = false
+name         = "wyrtloom-workspace-files"
+version      = "0.2.0"
+class        = "unsafe"
+implements   = [{ contract = "wyrtloom.workspace", version = "0.2.0" }]
+capabilities = [{ kind = "file_write", target = "./workspace-files" }]
+[plugin.settings]
+# folders = ["/home/you/notes"]
 
 [[plugin]]
 name         = "plugin-logger-sqlite"

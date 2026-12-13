@@ -19,6 +19,7 @@ pub mod plugin;
 pub mod profile;
 pub mod provider;
 pub mod report;
+pub mod router;
 pub mod sandbox;
 pub mod security;
 pub mod settings;
@@ -29,3 +30,5 @@ pub mod users;
 pub mod util;
 pub mod worker;
 pub mod workspace;
+#[cfg(feature = "testing")]
+pub mod workspace_contract;

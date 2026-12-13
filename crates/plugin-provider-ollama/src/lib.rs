@@ -54,6 +54,23 @@ impl OllamaProvider {
     }
 }
 
+/// How long to wait for the list of models.
+const LIST_TIMEOUT: Duration = Duration::from_secs(10);
+/// More takes more memory on the computer that runs it, so it is for a person to ask for.
+const USUAL_CONTEXT: u32 = 8192;
+
+/// A model in Ollama's list.
+fn described(m: &serde_json::Value) -> Option<ModelDescriptor> {
+    let most = m["details"]["context_length"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
+    Some(ModelDescriptor {
+        id: m["name"].as_str()?.to_string(),
+        description: most.map(|n| format!("up to {n} tokens, which takes more memory")),
+        cost_per_input_token: None,
+        cost_per_output_token: None,
+        context_tokens: most.map(|n| n.min(USUAL_CONTEXT)),
+    })
+}
+
 /// Validate that the base URL is localhost-over-http or HTTPS — prevents SSRF.
 ///
 /// String `starts_with` was unsound: `http://localhost@evil.com`,
@@ -286,24 +303,23 @@ impl LlmProvider for OllamaProvider {
     }
 
     fn models(&self) -> Vec<ModelDescriptor> {
+        self.offer().unwrap_or_default()
+    }
+
+    fn offer(&self) -> Result<Vec<ModelDescriptor>, ProviderError> {
         let url = format!("{}/api/tags", self.base_url);
-        let Ok(resp) = self.client.get(&url).send() else { return vec![] };
+        let resp = self.client.get(&url).timeout(LIST_TIMEOUT).send();
+        let resp = resp.map_err(|_| ProviderError::Transport("nothing answers there".into()))?;
+        let no_ollama = || ProviderError::Provider("what answers there is not Ollama".into());
+        if !resp.status().is_success() {
+            return Err(no_ollama());
+        }
         // Bound the body here too (finding 025): /api/tags is the same untrusted
         // endpoint and must not be allowed to exhaust memory.
-        let Ok(bytes) = read_capped_body(resp) else { return vec![] };
-        let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return vec![] };
-        body["models"]
-            .as_array()
-            .unwrap_or(&vec![])
-            .iter()
-            .filter_map(|m| m["name"].as_str())
-            .map(|name| ModelDescriptor {
-                id: name.to_string(),
-                description: None,
-                cost_per_input_token: None,
-                cost_per_output_token: None,
-            })
-            .collect()
+        let bytes = read_capped_body(resp)?;
+        let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| no_ollama())?;
+        let models = body["models"].as_array().ok_or_else(no_ollama)?;
+        Ok(models.iter().filter_map(described).collect())
     }
 }
 
@@ -311,6 +327,15 @@ impl LlmProvider for OllamaProvider {
 mod tests {
     use super::*;
     use wyrtloom_core::provider::{GenerationRequest, Message};
+
+    #[test]
+    fn a_model_is_not_given_more_memory_than_asked_for() {
+        let model = |most: serde_json::Value| described(&serde_json::json!({ "name": "m", "details": { "context_length": most } })).unwrap();
+        assert_eq!(model(4096.into()).context_tokens, Some(4096));
+        assert_eq!(model(131072.into()).context_tokens, Some(8192));
+        assert!(model(131072.into()).description.unwrap().contains("131072"));
+        assert_eq!(described(&serde_json::json!({ "name": "old" })).unwrap().context_tokens, None);
+    }
 
     // 006 — URL validation
     #[test]

@@ -7,6 +7,7 @@
 use crate::check::Checked;
 use crate::kanban::{KanbanBoard, KanbanError, Work};
 use crate::report::{is_reserved, Merging, Recorder};
+use crate::settings::{Settings, Values};
 use crate::types::{ActorId, TaskId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -22,21 +23,111 @@ pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 /// Most lines that one search returns.
 pub const MAX_FOUND: usize = 100;
 const MAX_PATH_BYTES: usize = 500;
+const MAX_SOURCE: usize = 1000;
 
-/// A Git repository that cards may work on.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A folder that cards may work on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "ProjectEntry")]
 pub struct Project {
     pub name: String,
-    /// The repository's top folder, as an absolute path.
+    /// The folder, as an absolute path.
     pub path: String,
-    /// The branch that work starts from. It is never written to.
-    #[serde(default = "default_base")]
-    pub base: String,
+    /// The plugin that looks after it. `None` in configs from before there was a choice:
+    /// see [`Router`](crate::router::Router).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// What that plugin describes in [`Workspace::project_settings`].
+    #[serde(skip_serializing_if = "Values::is_empty")]
+    pub settings: Values,
 }
 
-fn default_base() -> String {
-    "main".into()
+/// A project as it is written in a config.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectEntry {
+    name: String,
+    path: String,
+    workspace: Option<String>,
+    #[serde(default)]
+    settings: Values,
+    /// Where Git's setting was before plugins had project settings of their own.
+    base: Option<String>,
+}
+
+impl From<ProjectEntry> for Project {
+    fn from(entry: ProjectEntry) -> Self {
+        let ProjectEntry { name, path, workspace, mut settings, base } = entry;
+        if let Some(base) = base {
+            settings.entry("base").or_insert(base.into());
+        }
+        Self { name, path, workspace, settings }
+    }
+}
+
+/// What a person names to make a project of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// An absolute path. Whether there is such a folder is not known yet.
+    Folder(String),
+    /// Anything that looks like an address, such as `https://…`.
+    Address(String),
+}
+
+impl Source {
+    pub fn parse(text: &str) -> Result<Self, WorkspaceError> {
+        let text = text.trim();
+        let refused = |why: &str| Err(WorkspaceError::Refused(why.into()));
+        if text.is_empty() || text.len() > MAX_SOURCE || text.chars().any(|c| c.is_control() || is_invisible(c)) {
+            return refused("name a folder or an address");
+        }
+        // It would end up in configs and logs.
+        let login = text.split_once("://").and_then(|(_, rest)| rest.split(['/', '?', '#']).next()?.rsplit_once('@'));
+        if login.is_some_and(|(login, _)| login.contains(':')) {
+            return refused("an address must not have a password in it");
+        }
+        if text.contains("://") || (!text.starts_with('/') && text.contains(':') && text.contains('@')) {
+            return Ok(Self::Address(text.into()));
+        }
+        if !Path::new(text).is_absolute() || text.split('/').any(|step| step == "..") {
+            return refused("a folder must be given as a full path without '..'");
+        }
+        Ok(Self::Folder(text.into()))
+    }
+}
+
+/// How well a plugin can look after a [`Source`]. The best comes last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fit {
+    No,
+    Possible,
+    Best,
+}
+
+/// What a plugin says about a [`Source`]. All texts are for people.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Offer {
+    pub fit: Fit,
+    /// What it found, or why it cannot.
+    pub says: String,
+    /// What it would do at once if it is chosen. A person agrees to exactly this.
+    pub will: Vec<String>,
+    /// Its suggestions for the project's settings.
+    pub settings: Values,
+}
+
+impl Offer {
+    pub fn no(why: impl Into<String>) -> Self {
+        Self { fit: Fit::No, says: why.into(), will: vec![], settings: Values::new() }
+    }
+}
+
+/// What became of [`Workspace::take_over`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct TakenOver {
+    pub done: Vec<String>,
+    /// Files that a person changed meanwhile. They were left as they are.
+    pub left: Vec<String>,
 }
 
 /// Where one card's work is kept.
@@ -122,6 +213,8 @@ pub type Extra<'a> = &'a dyn Fn(&dyn Fn(&str) -> Option<String>, bool) -> Vec<Fi
 pub enum WorkspaceError {
     #[error("there is no project '{0}' in wyrtloom.toml")]
     NoProject(String),
+    #[error("the project '{0}' is switched off: {1}")]
+    Off(String, String),
     /// Something the agent, or whoever chose the files, can put right.
     #[error("{0}")]
     Refused(String),
@@ -143,6 +236,43 @@ pub trait Workspace: Send + Sync {
     /// Work on these projects from now on, or change nothing if any cannot be used.
     fn set_projects(&self, _projects: &[Project]) -> Result<(), WorkspaceError> {
         Err(WorkspaceError::Refused("projects cannot be changed while running".into()))
+    }
+
+    /// Settings that each of its projects has.
+    fn project_settings(&self) -> Settings {
+        Settings { title: "", about: "", fields: vec![] }
+    }
+
+    /// Whether it could work on this project now, apart from what others do.
+    fn usable(&self, _project: &Project) -> Result<(), WorkspaceError> {
+        Ok(())
+    }
+
+    /// What it could do with `source`. It only looks, changes nothing, and answers soon.
+    fn offer(&self, _source: &Source) -> Offer {
+        Offer::no("It cannot be given new projects.")
+    }
+
+    /// Do what the offer said, and return the project. Can be repeated after a crash.
+    fn create(&self, name: &str, source: &Source, settings: &Values) -> Result<Project, WorkspaceError> {
+        match source {
+            Source::Folder(path) => {
+                Ok(Project { name: name.into(), path: path.clone(), workspace: None, settings: settings.clone() })
+            }
+            Source::Address(_) => Err(WorkspaceError::Refused("it needs a folder".into())),
+        }
+    }
+
+    /// Merged work that is not in the person's own folder yet. `None` if there is none,
+    /// or if people get it in another way, as with Git.
+    fn waiting(&self, _project: &str) -> Result<Option<Changes>, WorkspaceError> {
+        Ok(None)
+    }
+
+    /// Put merged work, which must still be at `commit`, into the person's own folder. A
+    /// person asked for it.
+    fn take_over(&self, _project: &str, _commit: &str) -> Result<TakenOver, WorkspaceError> {
+        Err(WorkspaceError::Refused("merged work of this project is not taken over like this".into()))
     }
 
     /// Make sure the card has a branch. With `fresh` it starts over from where it
@@ -275,6 +405,17 @@ pub fn overlap(a: &[String], b: &[String]) -> bool {
     let lower = |paths: &[String]| paths.iter().map(|p| p.to_lowercase()).collect::<Vec<_>>();
     let (a, b) = (lower(a), lower(b));
     a.iter().any(|x| b.iter().any(|y| covers(x, y) || covers(y, x)))
+}
+
+/// Whether a file probably holds something private, going by its name: hidden files, and
+/// usual names for keys. Plugins leave these out of what nobody chose file by file.
+pub fn seems_private(path: &str) -> bool {
+    let key = |name: &str| {
+        let name = name.to_lowercase();
+        let endings = [".pem", ".key", ".p12", ".pfx", ".kdbx", ".keystore", ".jks", ".ppk"];
+        name.starts_with("id_") || endings.iter().any(|e| name.ends_with(e))
+    };
+    path.split('/').any(|step| step.starts_with('.')) || path.rsplit('/').next().is_some_and(key)
 }
 
 /// Characters that a reader would not see, or that change how others are shown.
@@ -506,6 +647,16 @@ mod tests {
         assert!(!o("src", "src2/a"));
         assert!(!o("src/a", "src/b"));
         assert!(!overlap(&[], &["a".into()]));
+    }
+
+    #[test]
+    fn private_files_are_known_by_their_names() {
+        for private in [".env", "a/.git/config", ".ssh/x", "certs/server.PEM", "id_rsa", "a/id_ed25519.pub"] {
+            assert!(seems_private(private), "{private}");
+        }
+        for open in ["a", "src/env.rs", "keys.md", "grid_x", "a.b/c"] {
+            assert!(!seems_private(open), "{open}");
+        }
     }
 
     #[test]

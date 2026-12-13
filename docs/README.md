@@ -30,7 +30,9 @@ each component documents itself in its own repo (linked below).
   from the dashboard: design and security review.
 - **[delegation.md](delegation.md)** — cards that create cards
 - **[git-and-locks.md](git-and-locks.md)** — a Git branch per card, and file locks: how agents change files
-- **[workspaces.md](workspaces.md)** — choosing a plugin for each project's files: Git, plain folders, or a repository's address. A design, not built
+- **[choosing-plugins.md](choosing-plugins.md)** — the pattern for several plugins of one kind: offers, a choice, and a router
+- **[workspaces.md](workspaces.md)** — choosing a plugin for each project's files: Git or plain folders. Repositories from an address are not built yet
+- **[choosing-models.md](choosing-models.md)** — picking a model first, and which provider pays for it in which order. A design, not built
 - **[agent-loop.md](agent-loop.md)** — several tools in one run: how agents look around, change files and correct themselves
 - **[checks.md](checks.md)** — running and judging a project's tests, and recording the result, for Python so far, with the
   [research behind it](checks-research.md)
@@ -62,6 +64,7 @@ Per the one-repo-per-implementation rule, each plugin and the dashboard document
 | LLM provider (Nous Portal) | `wyrtloom-provider-nous` | [README](https://github.com/codepilots/wyrtloom-provider-nous) · [SECURITY](https://github.com/codepilots/wyrtloom-provider-nous/blob/main/SECURITY.md) |
 | LLM provider (local Hermes Agent) | `wyrtloom-provider-hermes` | [README](https://github.com/codepilots/wyrtloom-provider-hermes) · [SECURITY](https://github.com/codepilots/wyrtloom-provider-hermes/blob/main/SECURITY.md) |
 | Checks of Python projects | `wyrtloom-check-python` | [README](https://github.com/codepilots/wyrtloom-check-python) · [SECURITY](https://github.com/codepilots/wyrtloom-check-python/blob/main/SECURITY.md) |
+| Project files (plain folders) | `wyrtloom-workspace-files` | README and SECURITY in its folder; not on GitHub yet |
 | Project files (Git branches) | `wyrtloom-workspace-git` | [README](https://github.com/codepilots/wyrtloom-workspace-git) · [SECURITY](https://github.com/codepilots/wyrtloom-workspace-git/blob/main/SECURITY.md) |
 | Clock | `wyrtloom-clock` | in the folder beside this one, not published yet |
 | Stalled cards | `wyrtloom-stall-watch` | in the folder beside this one, not published yet |

@@ -24,7 +24,8 @@ So `required ⊆ declared ⊆ policy`, and any gap stops the boot.
 2. Match each enabled entry to the catalog. Disabled entries are ignored.
 3. Check that exactly one plugin provides each of kanban, logger, sandbox and escalation, and that the
    providers are those named by `[provider]` and `[[provider_choice]]`. The bus and the frontend are
-   optional, but listeners need the bus. There can be any number of listeners.
+   optional, but listeners need the bus. There can be any number of listeners, checkers and workspaces. A project whose plugin is missing is
+   switched off, and does not stop the start. Why: [choosing-plugins.md](choosing-plugins.md).
 4. Run `Bootstrapper::run_with` under the `[security]` policy.
 5. Only then construct plugins, so nothing opens a file or builds a client before it is verified.
 

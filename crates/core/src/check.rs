@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, TryLockError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 /// Lines of code, counted from 1.
@@ -99,6 +99,40 @@ pub struct Measured {
 }
 
 impl Measured {
+    /// Both, for a project in two languages.
+    fn and(mut self, other: Measured) -> Measured {
+        let both = |a: Option<u32>, b: Option<u32>| a.zip(b).map(|(a, b)| a + b);
+        // Nothing is known about them if there are none.
+        self.new_tests_need_change = match (self.new_tests, other.new_tests) {
+            (0, _) => other.new_tests_need_change,
+            (_, 0) => self.new_tests_need_change,
+            _ => both(self.new_tests_need_change, other.new_tests_need_change),
+        };
+        self.passed_before = both(self.passed_before, other.passed_before);
+        // A percentage of one language says nothing about the whole project.
+        (self.coverage, self.coverage_before) = (None, None);
+        self.tools.extend(other.tools);
+        self.failed.extend(other.failed);
+        self.skipped.extend(other.skipped);
+        self.lost.extend(other.lost);
+        self.unsteady.extend(other.unsteady);
+        self.unchecked.extend(other.unchecked);
+        self.not_run.extend(other.not_run);
+        self.branches.extend(other.branches);
+        self.missed.extend(other.missed);
+        self.risky.extend(other.risky);
+        self.warnings.extend(other.warnings);
+        self.passed += other.passed;
+        self.new_tests += other.new_tests;
+        self.lines += other.lines;
+        self.lines_run += other.lines_run;
+        self.faults += other.faults;
+        self.caught += other.caught;
+        self.faults_left_out += other.faults_left_out;
+        self.seconds += other.seconds;
+        self
+    }
+
     /// Faults to show: one per line and few per file, as more are not read.
     pub fn shown_faults(&self) -> Vec<&Fault> {
         const PER_FILE: usize = 7;
@@ -133,7 +167,7 @@ pub struct Job<'a> {
     pub max_faults: u32,
 }
 
-#[derive(Error, Debug, PartialEq, Eq)]
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum CheckError {
     #[error("there are no tests")]
     NoTests,
@@ -389,7 +423,7 @@ impl Drop for Scratch {
 }
 
 /// The ordinary files in a folder that the host wrote itself, as paths below it.
-fn files_below(top: &Path) -> std::io::Result<Vec<String>> {
+pub fn files_below(top: &Path) -> std::io::Result<Vec<String>> {
     let (mut files, mut folders) = (vec![], vec![top.to_path_buf()]);
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(folder)? {
@@ -404,6 +438,78 @@ fn files_below(top: &Path) -> std::io::Result<Vec<String>> {
     }
     files.sort();
     Ok(files)
+}
+
+fn no_room(e: std::io::Error) -> WorkspaceError {
+    WorkspaceError::Storage(format!("no room for a copy: {e}"))
+}
+
+/// Copy the ordinary files in `from` to the new folder `to`.
+fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for file in files_below(from)? {
+        let new = to.join(&file);
+        if let Some(folder) = new.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        std::fs::copy(from.join(&file), new)?;
+    }
+    Ok(())
+}
+
+/// Those of `checkers` that can check a project with these files. All of them are used.
+pub fn fitting<'a>(checkers: &'a [Arc<dyn Checker>], files: &[String]) -> Vec<&'a Arc<dyn Checker>> {
+    checkers.iter().filter(|c| c.finds(files)).collect()
+}
+
+/// Changed files that are more than text for people.
+fn changed_text(exported: &Exported) -> Vec<String> {
+    let changed = exported.changed.iter().filter(|c| !c.gone && !is_prose(&c.path));
+    changed.map(|c| c.path.clone()).collect()
+}
+
+/// What one checker found.
+struct One {
+    language: String,
+    /// Whether work can be good without knowing this.
+    matters: bool,
+    found: Result<Measured, CheckError>,
+}
+
+/// One result for all languages of a project. If one that matters could not be checked,
+/// this is never a pass.
+fn combine(mut each: Vec<One>) -> Result<Measured, CheckError> {
+    if each.len() == 1 {
+        return each.remove(0).found;
+    }
+    if each.iter().any(|o| o.found == Err(CheckError::Stopped)) {
+        return Err(CheckError::Stopped);
+    }
+    let is_bad = |m: &Measured| !(m.failed.is_empty() && m.lost.is_empty() && m.unsteady.is_empty());
+    // That something fails is worth knowing, whatever else is not known.
+    let fails = each.iter().any(|o| o.found.as_ref().is_ok_and(is_bad));
+    let none = each.iter().all(|o| o.found.is_err());
+    let (mut sum, mut open, mut notes) = (None::<Measured>, vec![], vec![]);
+    for One { language, matters, found } in each {
+        match found {
+            Ok(m) => sum = Some(sum.map_or(m.clone(), |sum| sum.and(m))),
+            Err(e) if (matters || none) && !fails => open.push((language, e)),
+            Err(e) => notes.push(format!("{language} was not checked: {e}")),
+        }
+    }
+    if none && open.is_empty() {
+        return Err(CheckError::Impossible("there is no checker for this kind of project".into()));
+    }
+    if !open.is_empty() {
+        if open.iter().all(|(_, e)| *e == CheckError::NoTests) {
+            return Err(CheckError::NoTests);
+        }
+        let why: Vec<_> = open.into_iter().map(|(language, e)| format!("{language}: {e}")).collect();
+        return Err(CheckError::Impossible(why.join("; ")));
+    }
+    let mut sum = sum.unwrap_or_default();
+    sum.warnings.extend(notes);
+    Ok(sum)
 }
 
 /// The checkers there are, and how to use them.
@@ -437,50 +543,104 @@ impl Checks {
         depth: Depth,
         stop: &dyn Fn() -> bool,
     ) -> Result<Outcome, WorkspaceError> {
-        let failed = |e: std::io::Error| WorkspaceError::Storage(format!("no room for a copy: {e}"));
-        let scratch = Scratch::new().map_err(failed)?;
+        let scratch = Scratch::new().map_err(no_room)?;
         let (new, old) = (scratch.0.join("new"), scratch.0.join("old"));
         let exported = workspace.export(branch, &new, &old)?;
-        let changed = || exported.changed.iter().filter(|c| !c.gone).map(|c| &c.path);
-        let checker = self.checkers.iter().find(|c| c.finds(&exported.files));
-        let job = Job {
-            project: &branch.project,
-            new: &new,
-            old: &old,
-            exported: &exported,
-            depth,
-            max_minutes: self.max_minutes,
-            max_faults: self.max_faults,
+        let changed = || exported.changed.iter().map(|c| &c.path);
+        let fitting = fitting(&self.checkers, &exported.files);
+        let found = match self.alone(stop) {
+            Ok(_busy) => self.run_each(&fitting, &branch.project, &scratch.0, &exported, depth, stop)?,
+            Err(e) => fitting.iter().map(|_| Err(e.clone())).collect(),
         };
-        let measured = match checker {
-            None => Err(CheckError::Impossible("there is no checker for this kind of project".into())),
-            Some(checker) => self.alone(stop).and_then(|_busy| checker.run(&job, stop)),
+        let seen = |path: &str| found.iter().zip(&fitting).any(|(f, c)| f.is_ok() && c.measures(path));
+        let unmeasured: Vec<_> = exported
+            .changed
+            .iter()
+            .filter(|c| !c.gone && !is_prose(&c.path) && !seen(&c.path))
+            .map(|c| c.path.clone())
+            .collect();
+        let with = |(found, c): (_, &&Arc<dyn Checker>)| One {
+            language: c.language().into(),
+            matters: changed().any(|p| c.measures(p)),
+            found,
         };
-        let measured = measured.map(|m| {
+        let measured = combine(found.into_iter().zip(&fitting).map(with).collect()).map(|m| {
             let mut m = clean(&m);
             // Kept with the card, and nobody reads more.
             m.failed.iter_mut().skip(20).for_each(|f| f.why.clear());
             m
         });
-        let seen = |path: &str| measured.is_ok() && checker.is_some_and(|c| c.measures(path));
-        let unmeasured = changed().filter(|p| !is_prose(p) && !seen(p)).cloned().collect();
+        // Without a result, nothing was.
+        let unmeasured = if measured.is_ok() { unmeasured } else { changed_text(&exported) };
         Ok(Outcome { measured, unmeasured, exported })
     }
 
-    /// Run a program of the agent with the files on `branch` as they are now.
+    /// What each of `checkers` finds, on a copy of its own: they run what an agent wrote,
+    /// and one must not see what another left behind. The folders are in `room`.
+    fn run_each(
+        &self,
+        checkers: &[&Arc<dyn Checker>],
+        project: &str,
+        room: &Path,
+        exported: &Exported,
+        depth: Depth,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<Result<Measured, CheckError>>, WorkspaceError> {
+        let began = Instant::now();
+        let count = checkers.len() as u32;
+        let mut found = vec![];
+        for (n, checker) in checkers.iter().enumerate() {
+            let mut room = room.to_path_buf();
+            if count > 1 {
+                let own = room.join(n.to_string());
+                for side in ["new", "old"] {
+                    copy(&room.join(side), &own.join(side)).map_err(no_room)?;
+                }
+                room = own;
+            }
+            // Together they have the time and the faults that one would have.
+            let used = u32::try_from(began.elapsed().as_secs() / 60).unwrap_or(u32::MAX);
+            let left = self.max_minutes.saturating_sub(used) / (count - n as u32);
+            let job = Job {
+                project,
+                new: &room.join("new"),
+                old: &room.join("old"),
+                exported,
+                depth,
+                max_minutes: left.max(1),
+                max_faults: self.max_faults.div_ceil(count),
+            };
+            found.push(checker.run(&job, stop));
+        }
+        Ok(found)
+    }
+
+    /// Run a program of the agent with the files on `branch` as they are now. `language` is
+    /// only needed if the project has several.
     pub fn try_out(
         &self,
         workspace: &dyn Workspace,
         branch: &Branch,
         program: &str,
+        language: Option<&str>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Result<String, CheckError>, WorkspaceError> {
-        let failed = |e: std::io::Error| WorkspaceError::Storage(format!("no room for a copy: {e}"));
-        let scratch = Scratch::new().map_err(failed)?;
+        let scratch = Scratch::new().map_err(no_room)?;
         let new = scratch.0.join("new");
         let exported = workspace.export(branch, &new, &scratch.0.join("old"))?;
-        let Some(checker) = self.checkers.iter().find(|c| c.finds(&exported.files)) else {
-            return Ok(Err(CheckError::Impossible("programs cannot be run for this kind of project".into())));
+        let fitting = fitting(&self.checkers, &exported.files);
+        let named = |c: &&&Arc<dyn Checker>| language.is_some_and(|l| l.eq_ignore_ascii_case(c.language()));
+        let checker = match fitting[..] {
+            [] => return Ok(Err(CheckError::Impossible("programs cannot be run for this kind of project".into()))),
+            [only] => only,
+            _ => match fitting.iter().find(named) {
+                Some(checker) => checker,
+                None => {
+                    let names: Vec<_> = fitting.iter().map(|c| c.language()).collect();
+                    let why = format!("this project has several languages; add \"language\" with one of: {}", names.join(", "));
+                    return Ok(Err(CheckError::Impossible(why)));
+                }
+            },
         };
         let printed = self.alone(stop).and_then(|_busy| checker.try_out(&branch.project, &new, program, stop));
         Ok(printed.map(|text| mark_invisible(&text)))
@@ -493,27 +653,25 @@ impl Checks {
         project: &str,
         stop: &dyn Fn() -> bool,
     ) -> Result<Result<Measured, CheckError>, WorkspaceError> {
-        let failed = |e: std::io::Error| WorkspaceError::Storage(format!("no room for a copy: {e}"));
-        let scratch = Scratch::new().map_err(failed)?;
+        let scratch = Scratch::new().map_err(no_room)?;
         let (new, old) = (scratch.0.join("new"), scratch.0.join("old"));
         workspace.export_merged(project, &new)?;
         // Compared with nothing, as it is not about a change.
-        std::fs::create_dir(&old).map_err(failed)?;
-        let files = files_below(&new).map_err(failed)?;
+        std::fs::create_dir(&old).map_err(no_room)?;
+        let files = files_below(&new).map_err(no_room)?;
         let exported = Exported { commit: String::new(), base: String::new(), files, changed: vec![] };
-        let Some(checker) = self.checkers.iter().find(|c| c.finds(&exported.files)) else {
-            return Ok(Err(CheckError::Impossible("there is no checker for this kind of project".into())));
+        let fitting = fitting(&self.checkers, &exported.files);
+        let found = match self.alone(stop) {
+            Ok(_busy) => self.run_each(&fitting, project, &scratch.0, &exported, Depth::Tests, stop)?,
+            Err(e) => return Ok(Err(e)),
         };
-        let job = Job {
-            project,
-            new: &new,
-            old: &old,
-            exported: &exported,
-            depth: Depth::Tests,
-            max_minutes: self.max_minutes,
-            max_faults: 0,
-        };
-        Ok(self.alone(stop).and_then(|_busy| checker.run(&job, stop)).map(|m| clean(&m)))
+        let each = found.into_iter().zip(&fitting).map(|(found, c)| One {
+            language: c.language().into(),
+            // A few scripts without tests beside a program that has them are no trouble.
+            matters: found != Err(CheckError::NoTests),
+            found,
+        });
+        Ok(combine(each.collect()).map(|m| clean(&m)))
     }
 
     fn alone(&self, stop: &dyn Fn() -> bool) -> Result<std::sync::MutexGuard<'_, ()>, CheckError> {
@@ -717,5 +875,34 @@ mod tests {
     fn text_for_people_is_not_inspected() {
         assert!(is_prose("docs/A.MD") && is_prose("x/logo.svg"));
         assert!(!is_prose("run.sh") && !is_prose("test") && !is_prose("requirements.txt") && !is_prose(".github/ci.yml"));
+    }
+
+    #[test]
+    fn results_of_several_languages_are_added_up_and_gaps_are_no_pass() {
+        let one = |language: &str, matters, found| One { language: language.into(), matters, found };
+        let impossible = || Err(CheckError::Impossible("no tools".into()));
+        let failing = || Measured { failed: vec![Failure { test: "t".into(), why: "w".into(), before: false }], ..solid() };
+        let a = Measured { new_tests: 2, new_tests_need_change: Some(1), coverage: Some(90), missed: vec![fault(1)], ..solid() };
+
+        let sum = combine(vec![one("A", true, Ok(a.clone())), one("B", false, Ok(solid()))]).unwrap();
+        assert_eq!((sum.passed, sum.lines, sum.faults, sum.missed.len()), (6, 20, 8, 1));
+        assert_eq!((sum.new_tests_need_change, sum.coverage), (Some(1), None));
+        // One alone is left as it is.
+        assert_eq!(combine(vec![one("A", true, Ok(a.clone()))]), Ok(a));
+        assert_eq!(combine(vec![one("A", false, Err(CheckError::NoTests))]), Err(CheckError::NoTests));
+
+        // Not knowing about files that changed is never good.
+        let why = combine(vec![one("A", true, Ok(solid())), one("B", true, impossible())]);
+        assert_eq!(why, Err(CheckError::Impossible("B: no tools".into())));
+        assert_eq!(combine(vec![one("A", false, Ok(solid())), one("B", true, Err(CheckError::NoTests))]), Err(CheckError::NoTests));
+        // Elsewhere it is only said.
+        let sum = combine(vec![one("A", true, Ok(solid())), one("B", false, impossible())]).unwrap();
+        assert_eq!(sum.warnings, ["B was not checked: no tools"]);
+        // A failure is not hidden by it.
+        let sum = combine(vec![one("A", true, impossible()), one("B", false, Ok(failing()))]).unwrap();
+        assert_eq!((sum.failed.len(), sum.warnings.len()), (1, 1));
+        assert!(combine(vec![one("A", false, impossible()), one("B", false, impossible())]).is_err());
+        assert!(combine(vec![]).is_err());
+        assert_eq!(combine(vec![one("A", true, Ok(solid())), one("B", false, Err(CheckError::Stopped))]), Err(CheckError::Stopped));
     }
 }

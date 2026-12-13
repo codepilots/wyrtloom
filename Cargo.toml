@@ -63,6 +63,7 @@ wyrtloom-check-python       = { path = "../wyrtloom-check-python" }
 wyrtloom-dashboard-api      = { path = "../wyrtloom-dashboard-api" }
 wyrtloom-provider-hermes    = { path = "../wyrtloom-provider-hermes" }
 wyrtloom-provider-nous      = { path = "../wyrtloom-provider-nous" }
+wyrtloom-workspace-files = { path = "../wyrtloom-workspace-files" }
 wyrtloom-workspace-git      = { path = "../wyrtloom-workspace-git" }
 wyrtloom-clock              = { path = "../wyrtloom-clock" }
 wyrtloom-dependency-guard   = { path = "../wyrtloom-dependency-guard" }

@@ -54,6 +54,14 @@ A page should only show a kind that it does not know.
 Turning a plugin off takes back `allow_git` or `allow_sandboxed_run` if nothing else uses it. Folders and hosts in `[security]` stay,
 as they may be there for other reasons.
 
+## Other models for cards
+
+An Admin enters the address of a provider. Every provider plugin that is compiled in is asked what it finds there, except Hermes unless it is on, and the page lists the models with their
+context size. One that is added is saved as `[[provider_choice]]` ([runtime.md](runtime.md#which-provider-runs-a-card)), and the plugin and its host are asked about like any other permission.
+Only what is needed for that address is asked for. With Ollama the context is limited to 8192 tokens at first, as more takes more memory.
+
+If the settings of a plugin that is already on name new places, such as another folder for `wyrtloom-workspace-files`, those are asked about too, and places no longer named lose their permission.
+
 ## What a plugin listens for
 
 An overview also has what each plugin publishes and `listens` for, and a change may set `listens` by topic to `off`, `on` or `required`.
@@ -77,4 +85,4 @@ keeps failing is shown at the top, with the reason. See [plugin-messages.md](plu
 - The startup check does not open anything. A wrong model name or a port in use shows only at the start.
 - An Admin can still do anything through the whole-file editor, `PUT /api/config`, without these questions.
 - If two people change the same setting at once, the last one wins.
-- Changing to another provider, and the `[security]` and `[storage]` sections, are only in the file.
+- Changing the *usual* provider, and the `[security]` and `[storage]` sections, are only in the file.

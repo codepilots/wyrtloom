@@ -10,7 +10,7 @@ use crate::logger::{CallLog, CallLogger, LogError};
 use crate::report::Recorder;
 use crate::settings::SettingsStore;
 use crate::types::TaskId;
-use crate::workspace::Workspace;
+use crate::router::Router;
 use serde::Serialize;
 use std::sync::Arc;
 use thiserror::Error;
@@ -60,7 +60,7 @@ pub struct CoreHandles {
     pub board: Arc<dyn KanbanBoard>,
     pub calls: Arc<dyn CallHistory>,
     /// For showing and merging agents' changes. `None` if there are no projects.
-    pub workspace: Option<Arc<dyn Workspace>>,
+    pub workspace: Option<Arc<Router>>,
     /// Writes the result of a check into the project when a card is merged. `None` if
     /// checks are off.
     pub recorder: Option<Arc<Recorder>>,

@@ -2,6 +2,21 @@
 
 ---
 
+## A workspace for each project, all checkers that fit, and models to pick from (2026-12-13)
+
+- **Each project has its own workspace plugin.** You enter a folder, the plugins say what they can do with it, and you choose. A router passes calls on. New in `wyrtloom.toml`:
+  `workspace` and `settings` for a `[[project]]`; old entries still work. Repositories from an address are not built. Design: `docs/workspaces.md`.
+- **New plugin `wyrtloom-workspace-files`** for folders without Git. Merged work gets into the folder when you take it over.
+- **A folder without Git can be made a repository** from the page. Files such as `.env` are left out and named.
+- **A project that cannot be used is switched off alone,** with the reason. Before, a missing folder stopped the start.
+- **All checkers that fit a project run,** not only the first. A changed language that could not be checked is never a pass. The tool `run` takes a `language`.
+- **Models are looked up at an address** and added for cards in Settings, instead of writing `[[provider_choice]]` by hand.
+- **The pattern behind these** is in `docs/choosing-plugins.md`, and an idea for picking the model first in `docs/choosing-models.md`.
+- **Contract `wyrtloom.workspace` 0.2.0.** `LlmProvider` has `offer`, and `ModelDescriptor` has `context_tokens`.
+- **Building now needs `../wyrtloom-workspace-files`** beside this repo.
+
+---
+
 ## Plugins work together by messages, and cards choose their provider (2026-12-12)
 
 - **Plugins publish and hear messages.** Announcements are kept with the change they report, and delivered at least once, also after a restart. Before

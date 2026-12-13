@@ -25,6 +25,7 @@ Per-repo security models:
 - Agent as provider (runs commands) — [`wyrtloom-provider-hermes`](https://github.com/codepilots/wyrtloom-provider-hermes/blob/main/SECURITY.md).
 - Running agents' code in a sandbox to check it — [`wyrtloom-check-python`](https://github.com/codepilots/wyrtloom-check-python/blob/main/SECURITY.md), and [checks.md](checks.md#security-review).
 - Changing settings and permissions from the dashboard — [settings.md](settings.md#security-review).
+- Agents' file changes in folders without Git — `wyrtloom-workspace-files` (`SECURITY.md` there; not on GitHub yet).
 - Agents' file changes on Git branches — [`wyrtloom-workspace-git`](https://github.com/codepilots/wyrtloom-workspace-git/blob/main/SECURITY.md).
 
 ---

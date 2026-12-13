@@ -90,7 +90,12 @@ pub(crate) enum ToolCall {
     Delete { path: String },
     Check,
     /// Run a program, to see what the code really does.
-    Run { code: String },
+    Run {
+        code: String,
+        /// For a project with several.
+        #[serde(default)]
+        language: Option<String>,
+    },
     /// Why something a check found may stay as it is.
     Explain { path: String, line: u32, why: String },
 }
@@ -134,6 +139,7 @@ pub(crate) fn tools_schema(max_tools: u32, checks: bool) -> String {
     if checks {
         forms.push(form("check", &[]));
         forms.push(form("run", &["code"]));
+        forms.push(form("run", &["code", "language"]));
         forms.push(r#"{"type":"object","properties":{"tool":{"const":"explain"},"path":{"type":"string"},"line":{"type":"integer"},"why":{"type":"string"}},"required":["tool","path","line","why"],"additionalProperties":false}"#.into());
     }
     format!(
@@ -534,9 +540,9 @@ impl Desk {
                     "to do": cut(todo.as_deref().unwrap_or("nothing"), max),
                 }))
             }
-            ToolCall::Run { code } => {
+            ToolCall::Run { code, language } => {
                 let Some(c) = &self.checking else { return Err("there is no such tool here".into()) };
-                match c.checks.try_out(&*self.workspace, &self.branch, code, &*c.stop)? {
+                match c.checks.try_out(&*self.workspace, &self.branch, code, language.as_deref(), &*c.stop)? {
                     Ok(printed) => Ok(json!({ "printed": shorten(&printed, max) })),
                     Err(e) => Err(e.to_string().into()),
                 }

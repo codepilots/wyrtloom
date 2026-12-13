@@ -285,7 +285,10 @@ trait Checker {
 ```
 
 - It returns measurements only. The core gives the verdict, the feedback and the record, so **Good** means the same everywhere.
-- A project in several languages is checked by the first plugin that fits. Changed files it cannot measure are listed and inspected.
+- A project in several languages is checked by every plugin that fits, one after the other, each with its own copy. Together they have the time and the number of planted faults that one would have.
+  The worst result counts. Coverage in percent is left out then, as the numbers of different tools do not add up. Changed files that none can measure are listed and inspected.
+- If a language that the card changed could not be checked, the result is never a pass. If the card did not change it, there is a warning.
+- The agent's tool `run` takes a `language` if there are several.
 - A language without a plugin is **Not checked**. A measure that a language cannot take is left out and the report says so.
 
 ## Settings

@@ -87,7 +87,7 @@ fn rig(reply: impl Fn(&str) -> String + Send + Sync + 'static) -> Rig {
     git(dir.path(), &["init", "-q", "-b", "main"]);
     git(dir.path(), &["add", "."]);
     git(dir.path(), &["commit", "-qm", "c"]);
-    let project = Project { name: "p".into(), path: dir.path().to_str().unwrap().into(), base: "main".into() };
+    let project = Project { name: "p".into(), path: dir.path().to_str().unwrap().into(), ..Default::default() };
     Rig {
         board: Arc::new(SqliteKanbanBoard::in_memory().unwrap()),
         workspace: Arc::new(GitWorkspace::open(&[project]).unwrap()),
@@ -928,6 +928,51 @@ fn a_part_is_only_held_to_its_tests() {
     use wyrtloom_core::check::Depth;
     assert_eq!(*depths.lock().unwrap(), [Depth::Tests, Depth::Full]);
     assert_eq!(check_of(&r, id).verdict, Verdict::Good);
+}
+
+#[test]
+fn all_checkers_that_fit_are_used_each_on_a_copy_of_its_own() {
+    /// Knows files whose names start with its own.
+    struct One(&'static str, Option<CheckError>);
+    impl Checker for One {
+        fn language(&self) -> &str { self.0 }
+        fn finds(&self, files: &[String]) -> bool { files.iter().any(|f| self.measures(f)) }
+        fn measures(&self, path: &str) -> bool { path.starts_with(self.0) }
+        fn run(&self, job: &Job, _: &dyn Fn() -> bool) -> Result<Measured, CheckError> {
+            let left: Vec<_> = std::fs::read_dir(job.new).unwrap().flatten().filter(|f| f.file_name() == "left-behind").collect();
+            assert!(left.is_empty(), "one sees what another did");
+            std::fs::write(job.new.join("left-behind"), "x").unwrap();
+            std::fs::write(job.new.parent().unwrap().join("notes"), "x").unwrap();
+            self.1.clone().map_or(Ok(solid()), Err)
+        }
+        fn prepare(&self, _: &str, _: &Path) -> Result<String, CheckError> { unreachable!() }
+        fn try_out(&self, _: &str, _: &Path, program: &str, _: &dyn Fn() -> bool) -> Result<String, CheckError> {
+            Ok(format!("{} ran {program}", self.0))
+        }
+    }
+    let with = |b: Option<CheckError>| {
+        let r = stepper(|n, last| match n {
+            0 => uses(r#"{"tool":"run","code":"x"},{"tool":"run","code":"y","language":"B"}"#),
+            1 => {
+                assert!(last.contains("one of: a, b") && last.contains("b ran y"), "{last}");
+                write_a("new")
+            }
+            _ => FINISHED.into(),
+        });
+        let checkers: Vec<Arc<dyn Checker>> = vec![Arc::new(One("a", None)), Arc::new(One("b", b)), Arc::new(One("nothing-has-this", None))];
+        let checks = Checks { checkers, max_minutes: 1, max_faults: 1, min_lines: 90, send_back: 0, required: true, busy: Default::default() };
+        let r = Rig { checks: Some(Arc::new(checks)), ..r };
+        let id = r.card("change it", &["a"], &[]);
+        r.run_all();
+        check_of(&r, id)
+    };
+    let both = with(None);
+    let one = solid();
+    assert_eq!((both.verdict, both.measured.unwrap().passed), (Verdict::Good, 2 * one.passed));
+    // Nothing of the second was changed, so that it cannot be checked is only mentioned.
+    let half = with(Some(CheckError::Impossible("no tools".into())));
+    assert_eq!(half.verdict, Verdict::Good);
+    assert!(half.measured.unwrap().warnings.iter().any(|w| w.contains("b was not checked: no tools")));
 }
 
 #[test]

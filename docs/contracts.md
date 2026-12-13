@@ -53,7 +53,7 @@ The contract ids and their v0.1 floor versions come from
 | `wyrtloom.users` | `0.1.0` |
 | `wyrtloom.client_auth` | `0.1.0` |
 | `wyrtloom.frontend` | `0.1.0` |
-| `wyrtloom.workspace` | `0.1.0` |
+| `wyrtloom.workspace` | `0.2.0` |
 
 ---
 
@@ -743,15 +743,22 @@ Design and security review: [runtime.md](runtime.md). Settings: [settings.md](se
 
 ## 11. `Workspace` — `wyrtloom.workspace`
 
-- **Contract id / version:** `wyrtloom.workspace` — `0.1.0`
-- **Source:** `workspace.rs`
-- **Implemented by:** `wyrtloom-workspace-git`
+- **Contract id / version:** `wyrtloom.workspace` — `0.2.0`
+- **Source:** `workspace.rs`, and `router.rs` for several plugins side by side
+- **Implemented by:** `wyrtloom-workspace-git`, `wyrtloom-workspace-files`
 
 ```rust
 pub trait Workspace: Send + Sync {
     fn projects(&self) -> Vec<String>;
     /// All or nothing; defaulted to a refusal.
     fn set_projects(&self, projects: &[Project]) -> Result<(), WorkspaceError>;
+    // New in 0.2.0, all defaulted: see workspaces.md.
+    fn project_settings(&self) -> Settings;
+    fn usable(&self, project: &Project) -> Result<(), WorkspaceError>;
+    fn offer(&self, source: &Source) -> Offer;
+    fn create(&self, name: &str, source: &Source, settings: &Values) -> Result<Project, WorkspaceError>;
+    fn waiting(&self, project: &str) -> Result<Option<Changes>, WorkspaceError>;
+    fn take_over(&self, project: &str, commit: &str) -> Result<TakenOver, WorkspaceError>;
     fn open(&self, branch: &Branch, fresh: bool) -> Result<(), WorkspaceError>;
     fn list(&self, branch: &Branch, paths: &[String]) -> Result<Vec<FileInfo>, WorkspaceError>;
     fn search(&self, branch: &Branch, paths: &[String], text: &str) -> Result<Vec<Found>, WorkspaceError>;
@@ -766,15 +773,17 @@ pub trait Workspace: Send + Sync {
 
 Implementations must leave people's own branches and folders alone, follow no links out of the
 project, run none of its code, and allow every step to be repeated after a crash. Merge through
-`workspace::approve`, which also marks the card done.
+`workspace::approve`, which also marks the card done. `offer` must change nothing and run nothing.
 
-Design and security review: [git-and-locks.md](git-and-locks.md).
+The core's `workspace_contract` (feature `testing`) has tests that every implementation should pass.
+
+Design and security review: [git-and-locks.md](git-and-locks.md) and [workspaces.md](workspaces.md).
 
 ---
 
 ## 12. `Checker` — `wyrtloom.check`
 
-Runs and measures the tests of projects in one language. The only contract that several plugins may provide at once. The trait, and what
+Runs and measures the tests of projects in one language. Several plugins may provide it, and all that fit a project run. The trait, and what
 the core makes of its answers, are in [checks.md](checks.md#one-plugin-per-language).
 
 - MUST run the project's code only where it can reach nothing, or refuse. There is no unprotected mode.

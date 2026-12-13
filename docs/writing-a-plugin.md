@@ -53,6 +53,8 @@ required) — that is exactly how `plugin-kanban-sqlite` declares `0.2.0` agains
 
 ---
 
+If there are already plugins for that contract, see [choosing-plugins.md](choosing-plugins.md) for how one is picked, or how they work together.
+
 ## 2. Cargo conventions
 
 Reference `wyrtloom-core` by a **sibling path dependency**, with a commented

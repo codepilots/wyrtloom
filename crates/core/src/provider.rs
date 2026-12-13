@@ -74,6 +74,9 @@ pub struct ModelDescriptor {
     pub description: Option<String>,
     pub cost_per_input_token: Option<Money>,
     pub cost_per_output_token: Option<Money>,
+    /// How many tokens to run it with, taken in and given out together, if known.
+    #[serde(default)]
+    pub context_tokens: Option<u32>,
 }
 
 #[derive(Error, Debug)]
@@ -105,6 +108,12 @@ pub trait LlmProvider: Send + Sync {
         self.generate(req)
     }
     fn models(&self) -> Vec<ModelDescriptor>;
+
+    /// The models a person can choose from here, or why this provider is of no use at this
+    /// address. A person has asked, and reads the answer.
+    fn offer(&self) -> Result<Vec<ModelDescriptor>, ProviderError> {
+        Ok(self.models())
+    }
 }
 
 #[cfg(test)]

@@ -18,6 +18,7 @@ use wyrtloom_core::sandbox::{ResourceLimits, SafeModule};
 use wyrtloom_core::security::{SecurityModule, SecurityPolicy};
 use wyrtloom_core::steps::StepLimits;
 use wyrtloom_core::worker::{self, Worker};
+use wyrtloom_core::workspace::Workspace;
 
 const USAGE: &str = "usage: wyrtloom [serve | prepare PROJECT]
   (no argument)  boot, run one example task and exit
@@ -164,6 +165,7 @@ fn serve(
         })
     });
     let recorder = checks.as_ref().map(|_| recorder(cfg.check.report_names).map(Arc::new)).transpose()?;
+    let workspace = plugins.workspace.clone().map(|w| w as Arc<dyn Workspace>);
     let standing = plugins::standing(cfg);
     let has_say = !plugins.members.is_empty() || !standing.is_empty();
     let hub = has_say.then(|| plugins::topics(cfg)).transpose()?.map(|topics| {
@@ -171,7 +173,7 @@ fn serve(
             members: plugins.members,
             topics,
             board: plugins.kanban.clone(),
-            workspace: plugins.workspace.clone(),
+            workspace: workspace.clone(),
             checks: checks.clone(),
             limits: limits(&cfg.delegation),
             // One that can run commands is for a person to choose.
@@ -196,6 +198,11 @@ fn serve(
     if let Some(workspace) = &plugins.workspace {
         let projects = workspace.projects();
         println!("[boot] projects: {}", if projects.is_empty() { "none yet".into() } else { projects.join(", ") });
+        for (project, why) in workspace.all_off() {
+            println!("[boot] the project '{project}' is switched off: {why}");
+        }
+    } else if !cfg.projects.is_empty() {
+        println!("[boot] projects are switched off, as no [[plugin]] that provides wyrtloom.workspace is enabled");
     }
     let worker = |n| Worker {
         pipeline: Pipeline {
@@ -214,7 +221,7 @@ fn serve(
             // Distinct from the demo's id, so recovery never touches its tasks.
             agent_id: worker::agent_id("agent:wyrtloom-worker", n),
             delegation,
-            workspace: plugins.workspace.clone(),
+            workspace: workspace.clone(),
             steps: usual.steps,
             checks: checks.clone(),
         },

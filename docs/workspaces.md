@@ -1,7 +1,7 @@
 # Choosing a workspace for each project
 
-**Status: a design, nothing is built** (2026-12-13). Today one plugin, `wyrtloom-workspace-git`, serves all projects, and they must be Git repositories on
-this computer. How it works is in [git-and-locks.md](git-and-locks.md).
+**Status: steps 1 to 3 are built** (2026-12-13): the router, offers for folders, and the files plugin. **Not built:** repositories from an address (step 4) and `project.added` (step 5).
+How the Git plugin works is in [git-and-locks.md](git-and-locks.md), and the general pattern in [choosing-plugins.md](choosing-plugins.md).
 
 The aim: you enter a folder or the address of a repository. The plugins that can work with it say so, you choose one, and that project uses it from then on.
 
@@ -36,8 +36,8 @@ The aim: you enter a folder or the address of a repository. The plugins that can
 from one. The offer says so, and lists how many files would be in that commit. Files that the files plugin would leave out, such as `.env`, are left out here too and named, as
 what is committed can go to the model's provider. Your files themselves are not changed. A folder inside another repository is refused.
 
-If two fit equally well, none is preselected. If none fits, nothing is added and the reasons are shown. A workspace plugin that is turned off is named, but not asked:
-it has no permission to look yet.
+If two fit equally well, none is preselected. If none fits, nothing is added and the reasons are shown. A workspace plugin that is turned off is not asked, as it has no
+permission to look yet, and it is not named either.
 
 ## In the config
 
@@ -55,20 +55,20 @@ workspace = "wyrtloom-workspace-files"
 settings  = { ignore = ["private/"], keep_days = 30 }
 ```
 
-- `workspace` can be left out if exactly one workspace plugin is on. A `base` outside `settings` is still understood. So today's configs stay valid.
+- If `workspace` is left out, the project belongs to the Git plugin. A `base` outside `settings` is still understood. So today's configs stay valid.
 - Each plugin describes its project settings in the same format as its others ([settings.md](settings.md)), so the page needs no knowledge of any plugin.
 - An older Wyrtloom does not start with a config that has the new fields.
 
-**A project that cannot be used** stays in the config and on the page, marked as off with the reason. Its cards are kept and do not run, and no new ones can be made for it. Cards that
+**A project that cannot be used** stays in the config and on the page, marked as off with the reason. Its cards are kept. One that is run is blocked with the reason, and no new ones can be made for it. Cards that
 wait for a merge keep waiting, with their locks. The host looks again when an Admin presses *Try again*, and at each start. Mistakes in the config file itself, such as two projects with one name,
-still stop the start. This changes today's rule, by which a missing folder stops the host.
+still stop the start.
 
-**Changing a project's plugin** is possible only while no card has work under way on it, and nothing merged is waiting to be taken over. What one plugin keeps means nothing
-to another.
+**Changing a project's plugin** is not offered on the page. What one plugin keeps means nothing to another, so remove the project and add it again, once no card has work under
+way on it and nothing merged is waiting to be taken over.
 
 ## The contract
 
-`wyrtloom.workspace` becomes 0.2.0. `Workspace` itself stays as it is. New beside it:
+`wyrtloom.workspace` is 0.2.0. New on `Workspace`, all with a default, and shortened here:
 
 ```rust
 pub enum Source { Folder(PathBuf), Address(String) }
@@ -85,11 +85,19 @@ pub struct Offer {
     pub settings: Values,
 }
 
-pub trait Workspaces: Send + Sync {
+pub trait Workspace: Send + Sync {
+    /// The settings that each project has with this plugin.
+    fn project_settings(&self) -> Settings;
+    /// Whether the project can be used now.
+    fn usable(&self, project: &Project) -> Result<(), WorkspaceError>;
     /// Look, and change nothing. Has to answer within a few seconds.
     fn offer(&self, source: &Source) -> Offer;
     /// Do what the offer said. Can be repeated after a crash.
     fn create(&self, name: &str, source: &Source, settings: &Values) -> Result<Project, WorkspaceError>;
+    /// Merged work that is not in the person's folder yet, and putting it there.
+    fn waiting(&self, project: &str) -> Result<Option<Changes>, WorkspaceError>;
+    fn take_over(&self, project: &str, commit: &str) -> Result<TakenOver, WorkspaceError>;
+    // … and what there was before
 }
 ```
 
@@ -103,9 +111,9 @@ no difference. Nearly every call already names its project. The exceptions:
   off instead.
 
 The router also refuses two projects whose folders are the same **or lie inside each other**, whichever plugin they have. File locks go by project and would not hold
-between them. Today only the same repository twice is refused.
+between them.
 
-### What is still tied to Git
+### What was tied to Git
 
 | Where | Change |
 |---|---|
@@ -130,10 +138,10 @@ between them. Today only the same repository twice is refused.
 | Your own edits | Taken into the merged version before a card starts. If you and Wyrtloom changed the same file, the card is blocked and names it |
 | Merge | File by file. Two changes to one file are a conflict. Joining them line by line can come later |
 | **Take over** | Copies merged changes into your folder, after a yes. A file that you changed since is left alone and named |
-| Clean-up | Versions that nothing points to are deleted after `keep_days`, a setting of the project (30 unless changed; 0 keeps them for good). Until then they allow undoing |
+| Clean-up | Versions that nothing points to are deleted after `keep_days`, a setting of the project (30 unless changed; 0 keeps them for good). There is no button to go back to one yet |
 
-The copy into your folder is the one step that cannot be done all at once. The plugin writes down what it is about to do, replaces each file by a rename, and finishes
-the list after a crash.
+The copy into your folder is the one step that cannot be done all at once. The plugin replaces each file by a rename. After a crash it compares again: files that were already copied are the same as the
+merged work, and the rest still waits to be taken over.
 
 **The important difference to Git:** the Git plugin sees only what was committed. A folder has everything in it, such as `.env` or private letters, and what a card may read goes to
 the model's provider. So this plugin leaves out, by default:
@@ -146,6 +154,8 @@ The offer says how many files it would see and how many it leaves out. A file th
 
 ## Repositories from an address
 
+**Not built.** For now the Git plugin answers an address with no. Make a copy yourself and add its folder.
+
 The Git plugin copies the repository into `projects/NAME` under Wyrtloom's folder, and works there as it does now.
 
 - **Fetching:** a *Fetch* button on the project. Later perhaps on `clock.tick`.
@@ -156,6 +166,8 @@ The Git plugin copies the repository into `projects/NAME` under Wyrtloom's folde
 **One thing is awkward:** permissions are granted at the start, so the first address on a new host needs a restart. I would accept that at first.
 
 ## Telling other plugins
+
+**Not built.**
 
 After a project is added the core announces `project.added` with its name. Names starting with `project.` then belong to the core. Two uses:
 
@@ -172,7 +184,7 @@ other announcements that is a weaker promise, and listeners must be told so.
 | Threat | Handling |
 |---|---|
 | Someone uses offers to find out what is on this computer | Only Admins can ask, who can already add any folder. Each question goes into the audit log |
-| A folder holds a prepared Git repository whose settings run programs when it is looked at | Looking uses only commands that read names and branches, with hooks off. Which settings can still run programs must be tested before building |
+| A folder holds a prepared Git repository whose settings run programs when it is looked at | Looking uses only commands that read names and branches, with hooks off. A test looks at a prepared repository and checks that nothing ran |
 | What was offered is not what is done | The offer is made again after the yes, and has to be the same |
 | Private files in a plain folder go to a model | Left out by default, and the offer gives the numbers. **You still have to check** |
 | An address runs a command (Git's `ext::`) or reads local files (`file://`) | Only `https://` and `ssh://`, checked by us and set for Git as well. An address that starts with `-` is refused |
@@ -192,11 +204,11 @@ other announcements that is a weaker promise, and listeners must be told so.
 
 ## Steps
 
-1. **The router,** with `workspace` and `settings` in the config, and projects that can be switched off. With one plugin nothing else changes to see.
+1. **The router (built),** with `workspace` and `settings` in the config, and projects that can be switched off. With one plugin nothing else changes to see.
    *Test:* all existing tests pass unchanged except the one for a missing folder, and two test workspaces side by side keep their projects apart.
-2. **Offers for folders,** with creating a repository, and the choice on the Projects page.
-3. **The files plugin.** It is the test of the contract: the tests for workspaces run against both plugins. What does not fit changes the contract, not the plugin.
-4. **Addresses:** copy and fetch, then push. With a security review of its own.
-5. **`project.added`,** and the first plugin that listens for it.
+2. **Offers for folders (built),** with creating a repository, and the choice on the Projects page.
+3. **The files plugin (built).** It is the test of the contract: the tests for workspaces run against both plugins. What does not fit changes the contract, not the plugin.
+4. **Addresses (not built):** copy and fetch, then push. With a security review of its own.
+5. **`project.added` (not built),** and the first plugin that listens for it.
 
 Each step is useful alone, and we can stop after any of them.

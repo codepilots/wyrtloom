@@ -28,15 +28,17 @@ use wyrtloom_core::logger::CallLogger;
 use wyrtloom_core::messages::{listening, Answered, Listening, Messages, Stand, Topics};
 use wyrtloom_core::plugin::{Capability, PluginClass, PluginManifest};
 use wyrtloom_core::provider::LlmProvider;
+use wyrtloom_core::router::{Keeper, Router};
 use wyrtloom_core::sandbox::SandboxRuntime;
 use wyrtloom_core::security::{SecurityModule, SecurityPolicy};
-use wyrtloom_core::settings::{Settings as Described, Values};
+use wyrtloom_core::settings::{ModelsOffered, Settings as Described, Values};
 use wyrtloom_core::storage::validate_db_path;
 use wyrtloom_core::types::SemVer;
-use wyrtloom_core::workspace::Workspace;
+use wyrtloom_core::workspace::{mark_invisible, Workspace};
 use wyrtloom_dashboard_api::server::{Dashboard, Settings as DashboardSettings};
 use wyrtloom_provider_hermes::HermesProvider;
 use wyrtloom_provider_nous::NousProvider;
+use wyrtloom_workspace_files::FilesWorkspace;
 use wyrtloom_workspace_git::GitWorkspace;
 
 /// What this process was started to do.
@@ -49,6 +51,7 @@ pub enum Mode {
 }
 
 /// What the host hands to plugins when it constructs them.
+#[derive(Clone)]
 pub struct Wiring {
     /// SQLite file for the board; `None` keeps it in memory.
     pub kanban_db: Option<String>,
@@ -57,8 +60,6 @@ pub struct Wiring {
     pub provider: ProviderSection,
     /// Others that a card may choose.
     pub choices: Vec<ProviderChoice>,
-    /// Repositories that cards may work on.
-    pub projects: Vec<Project>,
     /// Ask a human on the terminal when an agent blocks.
     pub interactive: bool,
     pub mode: Mode,
@@ -75,7 +76,6 @@ impl Wiring {
             logger_db: cfg.storage.logger_db.clone().or_else(|| env("WYRTLOOM_LOGGER_DB")),
             provider: cfg.provider.clone(),
             choices: cfg.choices.clone(),
-            projects: cfg.projects.clone(),
             interactive: std::env::var_os("WYRTLOOM_INTERACTIVE").is_some(),
             mode,
             config_path,
@@ -95,8 +95,8 @@ pub struct Plugins {
     pub logger: Arc<dyn CallLogger>,
     pub sandbox: Arc<dyn SandboxRuntime>,
     pub escalation: Arc<dyn HumanEscalation>,
-    /// Present when serving with the plugin enabled, even if there are no projects yet.
-    pub workspace: Option<Arc<dyn Workspace>>,
+    /// Present when serving with a workspace plugin enabled, even if there are no projects yet.
+    pub workspace: Option<Arc<Router>>,
     /// Empty unless `[check]` is on and this is serving.
     pub checkers: Vec<Arc<dyn Checker>>,
     /// Plugins that listen or publish, when serving.
@@ -126,7 +126,8 @@ enum Construct {
     Sandbox(fn(&Wiring) -> Result<Arc<dyn SandboxRuntime>>),
     Escalation(fn(&Wiring) -> Result<Arc<dyn HumanEscalation>>),
     Frontend(fn(&Settings) -> Result<Arc<dyn Frontend>>),
-    Workspace(fn(&Wiring) -> Result<Arc<dyn Workspace>>),
+    /// One for each way to keep projects.
+    Workspace(fn(&Values) -> Result<Arc<dyn Workspace>>),
     /// One for each language.
     Check(fn(&Values) -> Result<Arc<dyn Checker>>),
     Listener(fn(&Values) -> Result<Arc<dyn Listener>>),
@@ -152,7 +153,7 @@ impl Construct {
 
     /// Whether several enabled plugins may provide this contract.
     fn is_shared(&self) -> bool {
-        matches!(self, Construct::Provider(..) | Construct::Check(_) | Construct::Listener(_))
+        matches!(self, Construct::Provider(..) | Construct::Workspace(_) | Construct::Check(_) | Construct::Listener(_))
     }
 }
 
@@ -296,17 +297,33 @@ static CATALOG: &[Builtin] = &[
         }),
     },
     Builtin {
-        name: "wyrtloom-workspace-git",
-        version: (0, 1, 0),
+        name: GIT,
+        version: (0, 2, 0),
         class: PluginClass::Unsafe,
-        settings: || described("Project files", "Keeps each card's changes on a Git branch of its own. Cards cannot work on files without it."),
+        settings: || described("Git repositories", "Lets cards work on projects in Git. Keeps each card's changes on a branch of its own."),
         // It runs the `git` program on the repositories in [[project]], and writes
         // nowhere else.
         needs: |_, _| Ok(vec![Capability::Git]),
         messages: Messages::default,
-        construct: Construct::Workspace(|w| {
-            Ok(Arc::new(GitWorkspace::open(&w.projects).map_err(|e| anyhow!(e))?))
-        }),
+        construct: Construct::Workspace(|_| Ok(Arc::new(GitWorkspace::open(&[]).map_err(|e| anyhow!(e))?))),
+    },
+    Builtin {
+        name: "wyrtloom-workspace-files",
+        version: (0, 2, 0),
+        class: PluginClass::Unsafe,
+        settings: wyrtloom_workspace_files::settings,
+        needs: |_, settings| {
+            let values = serde_json::to_value(settings)?;
+            let places = wyrtloom_workspace_files::places(values.as_object().unwrap_or(&Values::new()));
+            let (folders, store) = places.map_err(|e| anyhow!(e))?;
+            let mut needs = vec![writes_beside(&format!("{store}/x"))?];
+            for folder in folders {
+                needs.extend([Capability::FileRead(folder.clone()), Capability::FileWrite(folder)]);
+            }
+            Ok(needs)
+        },
+        messages: Messages::default,
+        construct: Construct::Workspace(|values| Ok(Arc::new(FilesWorkspace::new(values).map_err(|e| anyhow!(e))?))),
     },
     Builtin {
         name: "wyrtloom-check-python",
@@ -499,10 +516,6 @@ fn verify<'a>(cfg: &'a Config, wiring: &Wiring) -> Result<(BootstrappedSystem, S
     for contract in REQUIRED {
         ensure!(provides(contract), "no enabled [[plugin]] provides {contract}");
     }
-    ensure!(
-        provides("wyrtloom.workspace") || cfg.projects.is_empty(),
-        "[[project]] entries need an enabled [[plugin]] that provides wyrtloom.workspace"
-    );
     if cfg.check.enabled {
         for contract in ["wyrtloom.check", "wyrtloom.workspace"] {
             ensure!(provides(contract), "[check] needs an enabled [[plugin]] that provides {contract}");
@@ -556,6 +569,40 @@ fn provider_named(selected: &Selected, name: &str) -> Option<&'static Builtin> {
     selected.iter().map(|(b, _)| *b).find(|b| matches!(b.construct, Construct::Provider(n, _) if n == name))
 }
 
+/// What each provider has at `address`, those with models first. One that can run commands
+/// is only asked if it is enabled: turning it on is for the config file.
+pub fn models_at(cfg: &Config, wiring: &Wiring, address: &str) -> Vec<ModelsOffered> {
+    let ask = |builtin: &'static Builtin| {
+        let Construct::Provider(name, open) = &builtin.construct else { return None };
+        let provider = ProviderSection { name: name.to_string(), base_url: address.into(), ..Default::default() };
+        let mut wiring = wiring.clone();
+        wiring.choices.push(ProviderChoice { id: "new".into(), provider: provider.clone() });
+        let enabled = cfg.plugins.iter().any(|p| p.enabled && p.manifest.name == builtin.name);
+        let found = if builtin.runs_commands(&wiring) && !enabled {
+            Err("it can run commands, so it must first be turned on in the config file".into())
+        } else {
+            open(&provider).map_err(|e| format!("{e:#}")).and_then(|p| p.offer().map_err(|e| e.to_string()))
+        };
+        let (mut models, why) = match found {
+            Ok(models) if models.is_empty() => (models, Some("there are no models".to_string())),
+            Ok(models) => (models, None),
+            Err(why) => (vec![], Some(mark_invisible(&why))),
+        };
+        // The texts are from whatever answered.
+        models.retain(|m| m.id.len() <= 200 && mark_invisible(&m.id) == m.id);
+        for m in &mut models {
+            m.description = m.description.take().map(|d| mark_invisible(&d).chars().take(200).collect());
+        }
+        Some(ModelsOffered { provider: name.to_string(), title: (builtin.settings)().title.into(), models, why })
+    };
+    let mut offers: Vec<_> = std::thread::scope(|scope| {
+        let asked: Vec<_> = CATALOG.iter().map(|b| scope.spawn(move || ask(b))).collect();
+        asked.into_iter().filter_map(|a| a.join().ok().flatten()).collect()
+    });
+    offers.sort_by_key(|o| o.models.is_empty());
+    offers
+}
+
 /// The usual provider, and then each that a card may choose.
 fn open_providers(selected: &Selected, wiring: &Wiring) -> Result<Vec<Provider>> {
     let ids = std::iter::once(None).chain(wiring.choices.iter().map(|c| Some(c.id.clone())));
@@ -599,10 +646,6 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
     let sandbox = constructor!(Sandbox, "wyrtloom.sandbox");
     let escalation = constructor!(Escalation, "wyrtloom.escalation");
 
-    let workspace = selected.iter().find_map(|(b, _)| match &b.construct {
-        Construct::Workspace(f) => Some((b.name, f)),
-        _ => None,
-    });
     let frontend = selected.iter().find_map(|(b, entry)| match &b.construct {
         Construct::Frontend(f) => Some((b.name, f, &entry.settings)),
         _ => None,
@@ -647,10 +690,7 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
         logger: start(logger, wiring)?,
         sandbox: start(sandbox, wiring)?,
         escalation: start(escalation, wiring)?,
-        workspace: workspace
-            .filter(|_| serving)
-            .map(|w| start(w, wiring))
-            .transpose()?,
+        workspace: if serving { router(&selected, &cfg.projects)? } else { None },
         checkers: if serving && cfg.check.enabled { allowed_checkers(cfg, wiring)? } else { vec![] },
         frontend: frontend
             .filter(|_| serving)
@@ -660,6 +700,30 @@ pub fn boot(cfg: &Config, wiring: &Wiring) -> Result<(BootstrappedSystem, Plugin
             .transpose()?,
     };
     Ok((sys, plugins))
+}
+
+/// Looks after projects that name no plugin, as it was the only one when that was allowed.
+pub const GIT: &str = "wyrtloom-workspace-git";
+
+/// The workspace plugins in `selected`, each with its projects. `None` if there are none.
+fn router(selected: &Selected, projects: &[Project]) -> Result<Option<Arc<Router>>> {
+    let mut keepers = vec![];
+    for (builtin, entry) in selected {
+        let Construct::Workspace(open) = &builtin.construct else { continue };
+        let failed = || format!("plugin '{}' failed to start", builtin.name);
+        keepers.push(Keeper {
+            name: builtin.name.into(),
+            title: (builtin.settings)().title.into(),
+            workspace: open(&plugin_values(entry)?).with_context(failed)?,
+        });
+    }
+    Ok((!keepers.is_empty()).then(|| Arc::new(Router::new(keepers, GIT, projects))))
+}
+
+/// The projects as a host started with `cfg` would have them, without starting one.
+pub fn workspace(cfg: &Config, wiring: &Wiring) -> Result<Option<Arc<Router>>> {
+    let (_, selected) = verify(cfg, wiring)?;
+    router(&selected, &cfg.projects)
 }
 
 /// The checkers that may hear of finished work, which is how they come to check it.
@@ -840,6 +904,8 @@ pub struct Known {
     /// An entry for it that is off and asks for nothing.
     pub entry: PluginEntry,
     shared: bool,
+    /// What config sections name it by, if it is a provider.
+    pub provider: Option<&'static str>,
 }
 
 impl Builtin {
@@ -865,6 +931,10 @@ impl Builtin {
                 may: vec![],
             },
             shared: self.construct.is_shared(),
+            provider: match self.construct {
+                Construct::Provider(name, _) => Some(name),
+                _ => None,
+            },
         }
     }
 }
@@ -927,7 +997,6 @@ mod tests {
             logger_db: None,
             provider: cfg.provider.clone(),
             choices: cfg.choices.clone(),
-            projects: cfg.projects.clone(),
             interactive: false,
             mode: Mode::Demo,
             config_path: "wyrtloom.toml".into(),
@@ -1175,8 +1244,9 @@ mod tests {
         let off = "enabled      = false\nname         = \"wyrtloom-workspace-git\"";
         assert!(SHIPPED.contains(off));
         let on = SHIPPED.replace(off, "name         = \"wyrtloom-workspace-git\"");
+        // Without a plugin they are off, but the rest goes on.
         let cfg = config(&project(SHIPPED));
-        assert_refused(&cfg, &in_memory(&cfg), "wyrtloom.workspace");
+        boot(&cfg, &in_memory(&cfg)).unwrap();
         let cfg = config(&project(&on));
         assert_refused(&cfg, &in_memory(&cfg), "capability denied: Git");
         // Allowed, it is opened only for serving: the demo works on no files.
@@ -1184,6 +1254,50 @@ mod tests {
         let cfg = config(&project(&allowed));
         let (_, plugins) = boot(&cfg, &in_memory(&cfg)).unwrap();
         assert!(plugins.workspace.is_none());
+    }
+
+    #[test]
+    fn a_project_that_cannot_be_used_is_switched_off_alone() {
+        let dir = std::env::temp_dir().join(format!("wyrtloom-two-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("notes")).unwrap();
+        let at = dir.to_str().unwrap();
+        let text = SHIPPED
+            .replace("enabled      = false\nname         = \"wyrtloom-workspace-git\"", "name         = \"wyrtloom-workspace-git\"")
+            .replace("allow_git   = false", "allow_git   = true")
+            .replace("file_write_prefixes = [\".\"]", &format!("file_write_prefixes = [\".\", \"{at}\"]"));
+        let project = |name: &str, path: &str, rest: &str| format!("\n[[project]]\nname = \"{name}\"\npath = \"{path}\"\n{rest}");
+        let here = format!("{at}/code");
+        let commit = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "c"];
+        for args in [&["init", "-q", "-b", "main", &here][..], &[&["-C", &here][..], &commit].concat()] {
+            assert!(std::process::Command::new("git").args(args).status().unwrap().success());
+        }
+        let text = text
+            + &project("gone", "/nowhere/at/all", "")
+            + &project("notes", &format!("{at}/notes"), "workspace = \"wyrtloom-workspace-files\"\n")
+            + &project("code", &here, "");
+        let cfg = config(&text);
+        let router = workspace(&cfg, &in_memory(&cfg)).unwrap().unwrap();
+        assert!(router.off("gone").is_some());
+        assert!(router.off("notes").unwrap().contains("not turned on"), "{:?}", router.off("notes"));
+        assert_eq!(router.projects(), ["code"]);
+
+        // With the other plugin beside it, both kinds go at once.
+        let files = "enabled      = false\nname         = \"wyrtloom-workspace-files\"";
+        assert!(text.contains(files));
+        let text = text.replace(files, "name         = \"wyrtloom-workspace-files\"");
+        let text = text.replace("# folders = [\"/home/you/notes\"]", &format!("folders = [\"{at}\"]\nstore = \"{at}/store\""));
+        let cfg = config(&text);
+        // The manifest must say what the settings make it need.
+        assert!(workspace(&cfg, &in_memory(&cfg)).is_err());
+        let text = text.replace(
+            "{ kind = \"file_write\", target = \"./workspace-files\" }",
+            &format!("{{ kind = \"file_write\", target = \"{at}/store\" }}, {{ kind = \"file_read\", target = \"{at}\" }}, {{ kind = \"file_write\", target = \"{at}\" }}"),
+        );
+        let text = text.replace("file_read_prefixes  = []", &format!("file_read_prefixes  = [\"{at}\"]"));
+        let cfg = config(&text);
+        let router = workspace(&cfg, &in_memory(&cfg)).unwrap().unwrap();
+        assert_eq!((router.projects(), router.all_off().len()), (vec!["notes".to_string(), "code".into()], 1));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
