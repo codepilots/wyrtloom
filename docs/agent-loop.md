@@ -60,6 +60,7 @@ five files:
 | `edit` | Replaces a text that occurs once, and returns the new text around it |
 | `write` | Creates or replaces a file |
 | `delete` | Removes a file |
+| `skills`, `skill` | Find a [skill](skills.md), and open one or one of its files. Only offered if there are any for the project |
 
 - `search` and `read` cover `files` and `reads`; the others that change something cover only `files`.
 - Because an agent can look things up, a card may name a folder of any size. The limit of 20 files and 64 KiB

@@ -66,7 +66,7 @@ The contract ids and their v0.1 floor versions come from
   results; `0.4.0` questions and answers; `0.5.0` delegation and waiting runs;
   `0.6.0` project files and locks, stopping a running card,
   and continuing one whose run has ended; `0.7.0` messages, plugins' answers, follow-up
-  cards, a provider and skills for each card, and notes in the history).
+  cards, a provider and skills for each card, notes in the history, and a record of how runs ended).
 - **Source:** `kanban.rs`
 - **Implemented by:** `plugin-kanban-sqlite`
 

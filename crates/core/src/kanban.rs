@@ -1,4 +1,5 @@
 use crate::model_router::Pick;
+use crate::record::{RunRecord, Tally};
 use crate::skills::UsedSkill;
 use crate::check::Checked;
 use crate::escalation::HumanResponse;
@@ -327,6 +328,15 @@ pub struct Checkpoint {
     /// The skills it was given, so that the card goes on with the same versions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<UsedSkill>,
+    /// The skills its agent opened by itself. It gets the same versions again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opened: Vec<UsedSkill>,
+    /// The skills its agent was shown, at the start or in a search.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offered: Vec<UsedSkill>,
+    /// Unlike the counts above, which are limits, these never start anew.
+    #[serde(default)]
+    pub tally: Tally,
 }
 
 /// Work that an agent says is done.
@@ -339,7 +349,24 @@ pub struct Finished {
 
 impl Checkpoint {
     pub fn new(prompt: &str) -> Self {
-        Self { turns: vec![Message::user(prompt)], reply: None, attempts: 0, finished: None, sent_back: 0, pick: None, skills: vec![] }
+        Self {
+            turns: vec![Message::user(prompt)],
+            reply: None,
+            attempts: 0,
+            finished: None,
+            sent_back: 0,
+            pick: None,
+            skills: vec![],
+            opened: vec![],
+            offered: vec![],
+            tally: Tally::default(),
+        }
+    }
+
+    /// Add what a person says, and count it.
+    pub fn guide(&mut self, text: &str) {
+        self.tally.guided += 1;
+        self.add_guidance(text);
     }
 
     /// Extend the conversation with the model's blocked reply and the human's
@@ -364,7 +391,7 @@ impl Checkpoint {
     /// A person decided this, so the count of attempts starts anew.
     pub fn go_on(&mut self, guidance: Option<&str>) {
         match guidance {
-            Some(text) => self.add_guidance(text),
+            Some(text) => self.guide(text),
             // Without a reply there is nothing to add: it was never answered.
             None if self.reply.is_some() => self.add_guidance(GO_ON),
             None => {}
@@ -698,6 +725,13 @@ pub trait KanbanBoard: Send + Sync {
     fn note(&self, id: TaskId, actor: ActorId, text: String) -> Result<(), KanbanError> {
         let _ = (id, actor, text);
         Err(KanbanError::Storage("this board keeps no notes".into()))
+    }
+
+    /// How runs ended, newest first, at most `limit` (v0.7.0). A board that keeps them
+    /// notes each in the transaction that ends the run. None by default.
+    fn records(&self, limit: usize) -> Result<Vec<RunRecord>, KanbanError> {
+        let _ = limit;
+        Ok(vec![])
     }
 
     /// Where messages are kept (v0.7.0). `None` if the board cannot, and then plugins

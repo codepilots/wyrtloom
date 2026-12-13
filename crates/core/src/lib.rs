@@ -20,6 +20,7 @@ pub mod pipeline;
 pub mod plugin;
 pub mod profile;
 pub mod provider;
+pub mod record;
 pub mod report;
 pub mod router;
 pub mod sandbox;

@@ -13,6 +13,7 @@
 //!   018 – All kanban operations return Result; panics from .expect() are
 //!         replaced by proper error handling that records a failed log entry
 //!         and returns PipelineOutcome::Blocked instead of crashing.
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use crate::escalation::{ActionOption, Escalation, HumanEscalation, HumanResponse};
@@ -31,7 +32,7 @@ use crate::profile::TaskProfile;
 use crate::skills::{self, Loaded, SkillError, SkillStore};
 use crate::provider::{GenerationRequest, LlmProvider, Message, MessageRole, ProviderError};
 use crate::types::{ActorId, TaskId, Timestamp};
-use crate::steps::{tools_prompt, tools_schema, Checking, Desk, StepLimits, Steps, ToolCall, FILES_PROMPT, MAX_SKILL_TOKENS};
+use crate::steps::{tools_prompt, tools_schema, Checking, Desk, Shelf, SkillTools, StepLimits, Steps, ToolCall, FILES_PROMPT, MAX_SKILL_TOKENS};
 use crate::workspace::{self, Branch, FileChange, Workspace, WorkspaceError};
 
 /// Most LLM attempts one run may make, however often the human asks for a retry.
@@ -180,7 +181,7 @@ fn parse_llm_output(text: &str) -> Result<Reply, String> {
 ///
 /// `tools` is for an agent that changes files with tools: how many it may use at once,
 /// or 0 if it has to finish. `checks` is whether it can have its work checked.
-fn reply_schema(works_on_files: bool, may_split: bool, tools: Option<u32>, checks: bool) -> String {
+fn reply_schema(works_on_files: bool, may_split: bool, tools: Option<u32>, checks: bool, skills: SkillTools) -> String {
     const TEXT: &str = r#"{"type":"string"}"#;
     fn object(fields: &[(&str, &str)]) -> String {
         let names: Vec<_> = fields.iter().map(|(name, _)| format!("\"{name}\"")).collect();
@@ -213,7 +214,7 @@ fn reply_schema(works_on_files: bool, may_split: bool, tools: Option<u32>, check
         part.extend([("files", paths.as_str()), ("reads", &paths)]);
     }
     let mut forms = vec![object(&done), object(&[("status", &blocked), ("reason", TEXT)])];
-    let (using, tools) = (status("use"), tools.filter(|n| *n > 0).map(|n| tools_schema(n, checks)));
+    let (using, tools) = (status("use"), tools.filter(|n| *n > 0).map(|n| tools_schema(n, checks, skills)));
     if let Some(tools) = &tools {
         forms.insert(0, object(&[("status", &using), ("tools", tools)]));
     }
@@ -529,13 +530,17 @@ impl Pipeline {
         let may_split = self.delegation.filter(|d| {
             matches!(self.kanban.depth(task_id), Ok(Some(depth)) if depth < d.limits.max_depth)
         });
-        let desk = match self.desk(task_id, title, resuming) {
+        let mut desk = match self.desk(task_id, title, resuming) {
             Ok(desk) => desk,
             Err(why) => return self.record_blocked(task_id, why),
         };
+        if let Some(desk) = &mut desk {
+            desk.shelf = self.shelf(task_id, desk, &run, &skills);
+        }
+        let skill_tools = desk.as_ref().map_or(SkillTools::None, Desk::skill_tools);
         let mut system_prompt = self.profile.system_prompt.clone();
         match (&desk, &self.steps) {
-            (Some(_), Some(limits)) => system_prompt.push_str(&tools_prompt(limits, self.checks.is_some())),
+            (Some(_), Some(limits)) => system_prompt.push_str(&tools_prompt(limits, self.checks.is_some(), skill_tools)),
             (Some(_), None) => system_prompt.push_str(FILES_PROMPT),
             _ => {}
         }
@@ -546,7 +551,16 @@ impl Pipeline {
             }
         }
         if !skills.is_empty() {
-            system_prompt.push_str(&skills::prompt(&skills));
+            system_prompt.push_str(&skills::prompt(&skills, skill_tools == SkillTools::Files));
+        }
+        if let Some((desk, shelf)) = desk.as_ref().and_then(|d| Some((d, d.shelf.as_ref()?))) {
+            system_prompt.push_str(&shelf.suggest(&format!("{title}\n{user_prompt}"), &desk.work.project));
+            run.offered = shelf.offered.borrow().clone();
+        }
+        // What it was shown then is not kept with the conversation.
+        if skill_tools == SkillTools::Find && !run.opened.is_empty() {
+            let names: Vec<_> = run.opened.iter().map(|s| plain(&s.name)).collect();
+            system_prompt.push_str(&format!("\nYou opened these skills earlier in this task: {}. Open them again if you need them.", names.join(", ")));
         }
         // A card has judged its finished work, so the agent is only needed if that says so.
         if let (Some(finished), Some(desk)) = (run.finished.take(), &desk) {
@@ -558,6 +572,7 @@ impl Pipeline {
             match gate.advice(room).filter(|_| run.sent_back < self.send_back()) {
                 Some(advice) => {
                     run.sent_back += 1;
+                    run.tally.sent_back += 1;
                     eprintln!("[wyrtloom] task {task_id}: sent back after it was judged");
                     run.add_guidance(&format!(
                         "Your finished work was looked over. The findings below may quote the project or another \
@@ -579,7 +594,10 @@ impl Pipeline {
                 (Some(desk), Some(limits)) => {
                     self.work(task_id, desk, &system_prompt, limits, may_split.is_some(), &mut run)
                 }
-                _ => self.answer_once(task_id, desk.as_ref(), &system_prompt, may_split.is_some(), &run),
+                _ => {
+                    run.tally.calls += 1;
+                    self.answer_once(task_id, desk.as_ref(), &system_prompt, may_split.is_some(), &run)
+                }
             };
             let made = match made {
                 Ok(made) => made,
@@ -672,7 +690,7 @@ impl Pipeline {
                     };
                     return self.record_blocked(task_id, refused);
                 }
-                Decision::Retry { guidance: Some(text) } => run.add_guidance(&text),
+                Decision::Retry { guidance: Some(text) } => run.guide(&text),
                 Decision::Retry { guidance: None } => {}
             }
             eprintln!("[wyrtloom] task {} retry ({}/{})", task_id, run.attempts + 1, MAX_ATTEMPTS);
@@ -737,6 +755,46 @@ impl Pipeline {
         Ok(loaded)
     }
 
+    /// What the card's agent may do with skills. Those that bring their own get none, and
+    /// nor does a card that a person wants to run without.
+    fn shelf(&self, task_id: TaskId, desk: &Desk, run: &Checkpoint, given: &[Loaded]) -> Option<Shelf> {
+        let store = self.skills.as_ref().filter(|_| self.steps.is_some() && !self.provider.has_own_skills())?;
+        let wanted = match self.kanban.get(task_id).ok()?.skills {
+            Some(_) => given.iter().any(|s| !s.files.is_empty()),
+            None => match store.list() {
+                Ok(skills) => skills.iter().any(|s| s.in_use(Some(&desk.work.project))),
+                Err(e) => {
+                    eprintln!("[wyrtloom] task {task_id}: runs without skills: {e}");
+                    false
+                }
+            },
+        };
+        wanted.then(|| Shelf {
+            store: store.clone(),
+            given: given.iter().map(|s| s.used.clone()).collect(),
+            opened: RefCell::new(run.opened.clone()),
+            offered: RefCell::new(run.offered.clone()),
+        })
+    }
+
+    /// Keep which skills the agent found, and say on the card which it opened.
+    fn note_skills(&self, task_id: TaskId, desk: &Desk, run: &mut Checkpoint) {
+        let Some(shelf) = &desk.shelf else { return };
+        let (opened, offered) = (shelf.opened.borrow(), shelf.offered.borrow());
+        if *opened == run.opened && *offered == run.offered {
+            return;
+        }
+        for skill in opened.iter().filter(|s| !run.opened.contains(s)) {
+            let text = format!("the agent opened the skill {} ({})", plain(&skill.name), skill.checksum.get(..8).unwrap_or_default());
+            if let Err(e) = self.kanban.note(task_id, self.agent_id.clone(), text) {
+                eprintln!("[wyrtloom] the skills could not be noted: {e}");
+            }
+        }
+        run.opened = opened.clone();
+        run.offered = offered.clone();
+        self.keep(task_id, run);
+    }
+
     /// One call for the whole answer, with the files in it if the card has any. `Err` is
     /// for a run that has ended.
     fn answer_once(
@@ -755,7 +813,7 @@ impl Pipeline {
             last.content = format!("{}\n\n{}", last.content, desk.describe(&files, run.turns.len() > 1));
             tokens = tokens.max(WORK_OUTPUT_TOKENS);
         }
-        self.call(task_id, &messages, tokens, &reply_schema(desk.is_some(), may_split, None, false), run)
+        self.call(task_id, &messages, tokens, &reply_schema(desk.is_some(), may_split, None, false, SkillTools::None), run)
     }
 
     /// Let the agent work on the card's files with tools, until it is done or cannot go
@@ -792,14 +850,16 @@ impl Pipeline {
                     limits.max_steps
                 ), finished);
             };
-            let schema = reply_schema(true, may_split && !last, Some(if last { 0 } else { limits.max_tools }), desk.checking.is_some());
+            let schema = reply_schema(true, may_split && !last, Some(if last { 0 } else { limits.max_tools }), desk.checking.is_some(), desk.skill_tools());
             let messages = steps.messages(&opening);
+            run.tally.calls += 1;
             match self.call(task_id, &messages, tokens, &schema, run)? {
                 Ok(Attempt::Use { calls, raw }) => {
                     let (uses, went) = steps.run(desk, &raw, calls);
                     if let Err(e) = self.logger.record_tools(task_id, &uses) {
                         eprintln!("[wyrtloom] the tools used could not be logged: {e}");
                     }
+                    self.note_skills(task_id, desk, run);
                     if went.map_err(broken)? {
                         return pause("The agent keeps repeating the same step. What it changed is kept.".into(), finished);
                     }
@@ -844,6 +904,7 @@ impl Pipeline {
                     {
                         eprintln!("[wyrtloom] task {task_id}: the check sent the work back");
                         run.sent_back += 1;
+                        run.tally.sent_back += 1;
                         finished = Some((result, raw));
                         continue;
                     }
@@ -1007,7 +1068,7 @@ impl Pipeline {
             let board = self.kanban.clone();
             Checking::new(checks, Box::new(move || board.get(task_id).is_ok_and(|t| t.stopping)))
         });
-        Ok(Some(Desk { workspace, branch, work, message: workspace::message(title, task_id), checking, gate: Default::default() }))
+        Ok(Some(Desk { workspace, branch, work, message: workspace::message(title, task_id), checking, gate: Default::default(), shelf: None }))
     }
 
     /// The card that this one is a part of, if it still waits for it.
@@ -1411,7 +1472,7 @@ mod tests {
     #[test]
     fn the_schema_offers_only_what_the_card_may_do() {
         for (files, split) in [(false, false), (true, false), (false, true), (true, true)] {
-            let text = reply_schema(files, split, None, false);
+            let text = reply_schema(files, split, None, false, SkillTools::None);
             let schema: Value = serde_json::from_str(&text).unwrap();
             let forms = schema["anyOf"].as_array().unwrap();
             assert_eq!(forms.len(), if split { 3 } else { 2 });
@@ -1420,7 +1481,7 @@ mod tests {
             assert!(text.starts_with(r#"{"anyOf":[{"type":"object","properties":{"status":"#));
         }
         for (tools, forms) in [(0, 2), (8, 3)] {
-            let text = reply_schema(true, false, Some(tools), tools > 0);
+            let text = reply_schema(true, false, Some(tools), tools > 0, SkillTools::Find);
             assert_eq!(text.contains("\"explain\""), tools > 0);
             let schema: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(schema["anyOf"].as_array().unwrap().len(), forms);

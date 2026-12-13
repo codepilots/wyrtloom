@@ -20,7 +20,7 @@ use wyrtloom_core::provider::{
     ModelDescriptor, ProviderError, Usage,
 };
 use wyrtloom_core::order::Place;
-use wyrtloom_core::skills::{Contents, FoundSkill, Loaded, SkillChange, SkillDetail, SkillError, SkillInfo, SkillStore, UsedSkill};
+use wyrtloom_core::skills::{Contents, FoundSkill, Loaded, SkillChange, SkillDetail, SkillError, SkillHit, SkillInfo, SkillStore, UsedSkill};
 use wyrtloom_core::types::{ActorId, Money, TaskId, Timestamp};
 use wyrtloom_core::worker::Worker;
 
@@ -697,6 +697,7 @@ impl SkillStore for OneSkill {
         Ok(Loaded { used: UsedSkill { name: name.into(), checksum }, instructions, files: vec![] })
     }
     fn list(&self) -> Result<Vec<SkillInfo>, SkillError> { unimplemented!() }
+    fn search(&self, _: &str, _: Option<&str>, _: usize) -> Result<Vec<SkillHit>, SkillError> { unimplemented!() }
     fn get(&self, _: &str) -> Result<SkillDetail, SkillError> { unimplemented!() }
     fn contents(&self, _: &str, _: &str) -> Result<Contents, SkillError> { unimplemented!() }
     fn look(&self) -> Result<Vec<FoundSkill>, SkillError> { unimplemented!() }

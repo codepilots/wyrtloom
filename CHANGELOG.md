@@ -2,6 +2,14 @@
 
 ---
 
+## Agents find skills, and the board keeps a record (2026-12-13)
+
+- **An agent that works on files can find and open skills by itself,** unless you chose some for the card or wanted none. New tools `skills` and `skill`, and a list of up to five that share words with the task.
+- **The board notes how each run ended** and with which skills: `KanbanBoard::records` and the module `record`.
+- `SkillStore::search`, `SkillInfo::in_use`, and `opened`, `offered` and `tally` in `Checkpoint`.
+
+---
+
 ## Skills for cards (2026-12-13)
 
 - **Cards can be given skills,** which are advice for agents in the Agent Skills format. You accept each one first, and the card's history says which version it got. Design and next steps: `docs/skills.md`.

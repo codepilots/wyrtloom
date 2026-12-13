@@ -28,6 +28,8 @@ use wyrtloom_core::provider::{
     ProviderError, Usage,
 };
 use wyrtloom_core::logger::CallLogger;
+use wyrtloom_core::record::{Ending, Judgement};
+use wyrtloom_core::skills::{SkillChange, SkillStore};
 use wyrtloom_core::steps::StepLimits;
 use wyrtloom_core::types::TaskId;
 use wyrtloom_core::worker::{agent_id, Worker};
@@ -68,6 +70,7 @@ struct Rig {
     hub: Option<Arc<Hub>>,
     others: Vec<Model>,
     router: Option<Arc<dyn ModelRouter>>,
+    skills: Option<Arc<dyn SkillStore>>,
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -101,6 +104,7 @@ fn rig(reply: impl Fn(&str) -> String + Send + Sync + 'static) -> Rig {
         hub: None,
         others: vec![],
         router: None,
+        skills: None,
         dir,
     }
 }
@@ -126,7 +130,7 @@ impl Rig {
                 hub: self.hub.clone(),
                 others: self.others.clone(),
                 router: self.router.clone(),
-                skills: None,
+                skills: self.skills.clone(),
                 order: std::sync::Arc::new([]),
             },
             poll: Duration::from_millis(5),
@@ -1475,4 +1479,120 @@ fn a_person_can_stop_a_card_while_its_model_is_picked() {
     r.run_all();
     assert!(r.get(id).question.unwrap().reason.contains("Stopped by a person"));
     assert!(big.seen.lock().unwrap().is_empty());
+}
+
+// ── Skills that an agent finds by itself ────────────────────────────────────
+
+/// A store with the skill `greetings`, which has another file, and `invoices`.
+fn skill_store(dir: &Path) -> Arc<dyn SkillStore> {
+    for (name, about, body) in [
+        ("greetings", "How we word greetings in letters.", "Say Hail, as in examples/one.md."),
+        ("invoices", "How we number invoices.", "Count up."),
+    ] {
+        let place = dir.join("from").join(name);
+        std::fs::create_dir_all(place.join("examples")).unwrap();
+        std::fs::write(place.join("SKILL.md"), format!("---\nname: {name}\ndescription: {about}\n---\n{body}\n")).unwrap();
+        std::fs::write(place.join("examples/one.md"), "Hail, Ann!\n").unwrap();
+    }
+    let values = serde_json::json!({ "folders": [dir.join("from")], "store": dir.join("store") });
+    let store = wyrtloom_skills::Skills::open(values.as_object().unwrap()).unwrap();
+    for found in store.look().unwrap() {
+        let used = store.take_in(&found.path, "human:a".into()).unwrap();
+        store.accept(&used.name, &used.checksum, "human:a".into(), false).unwrap();
+    }
+    Arc::new(store)
+}
+
+fn system(r: &Rig, call: usize) -> String {
+    r.provider.seen.lock().unwrap()[call].messages[0].content.clone()
+}
+
+#[test]
+fn an_agent_finds_a_skill_by_itself_and_the_board_notes_how_it_went() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = stepper(|n, last| match n {
+        0 => uses(r#"{"tool":"skills","text":"write the greeting of a letter"}"#),
+        1 => {
+            assert!(last.contains("How we word greetings") && !last.contains("invoices"), "{last}");
+            uses(r#"{"tool":"skill","name":"greetings"},{"tool":"skill","name":"greetings","path":"examples/one.md"},
+                    {"tool":"skill","name":"greetings","path":"../../index.db"},{"tool":"skill","name":"nothing"}"#)
+        }
+        2 => {
+            assert!(last.contains("Say Hail") && last.contains("Hail, Ann!") && last.contains("advice a person has accepted"), "{last}");
+            assert!(last.contains("no such file") && last.contains("no such skill"), "{last}");
+            uses(r#"{"tool":"write","path":"a","content":"Hail\n"}"#)
+        }
+        _ => FINISHED.into(),
+    });
+    let r = Rig { skills: Some(skill_store(dir.path())), ..r };
+    let id = r.card("write a greeting", &["a"], &[]);
+    r.run_all();
+    let prompt = system(&r, 0);
+    assert!(prompt.contains(r#"{"tool":"skills""#));
+    // The words of the task find it before the agent has searched.
+    assert!(prompt.contains("How we word greetings") && !prompt.contains("invoices"), "{prompt}");
+    r.merge(id);
+
+    let notes: Vec<_> = r.get(id).history.into_iter().filter_map(|h| h.reason).collect();
+    assert_eq!(notes.iter().filter(|n| n.starts_with("the agent opened the skill greetings (")).count(), 1, "{notes:?}");
+    let run = &r.board.records(10).unwrap()[0];
+    assert_eq!((run.card, run.ending, run.judgement()), (id, Ending::Merged, Judgement::Good));
+    assert_eq!((run.given.len(), run.opened.len(), run.offered.len(), run.tally.calls), (0, 1, 1, 4));
+    assert_eq!(run.opened[0].name, "greetings");
+}
+
+#[test]
+fn skills_are_only_offered_where_there_are_any_to_find() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = skill_store(dir.path());
+    let run = |chosen: Option<&[&str]>| {
+        let r = stepper(|n, last| match n {
+            0 => uses(r#"{"tool":"skills","text":"greetings"},{"tool":"skill","name":"greetings","path":"examples/one.md"},{"tool":"skill","name":"invoices"}"#),
+            1 => format!(r#"{{"status":"blocked","reason":"{}"}}"#, last.matches("\"error\"").count()),
+            _ => unreachable!(),
+        });
+        let r = Rig { skills: Some(store.clone()), ..r };
+        let id = r.card("go", &["a"], &[]);
+        if let Some(names) = chosen {
+            r.board.choose_skills(id, "human:a".into(), Some(names.iter().map(|n| n.to_string()).collect())).unwrap();
+        }
+        r.run_all();
+        (system(&r, 0), r.get(id).question.unwrap().reason)
+    };
+    // Nobody chose, nobody wanted any, and one was chosen: only its files can be opened.
+    assert_eq!(run(None).1, "0");
+    let (prompt, errors) = run(Some(&[]));
+    assert!(!prompt.contains("skill") && errors == "3", "{prompt}");
+    let (prompt, errors) = run(Some(&["greetings"]));
+    assert!(prompt.contains("examples/one.md") && !prompt.contains(r#"{"tool":"skills""#) && errors == "2", "{prompt}");
+    // None for this project, so there is nothing to look for.
+    for name in ["greetings", "invoices"] {
+        store.change(name, &SkillChange { on: None, projects: Some(vec!["other".into()]) }, "human:a".into()).unwrap();
+    }
+    let (prompt, errors) = run(None);
+    assert!(!prompt.contains("skill") && errors == "3", "{prompt}");
+}
+
+#[test]
+fn a_card_that_goes_on_opens_the_same_version_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = stepper(|n, last| match n {
+        0 | 2 => uses(r#"{"tool":"skill","name":"greetings"}"#),
+        1 => r#"{"status":"blocked","reason":"which?"}"#.into(),
+        _ => {
+            assert!(last.contains("Say Hail") && !last.contains("Say Hello"), "{last}");
+            r#"{"status":"blocked","reason":"still"}"#.into()
+        }
+    });
+    let store = skill_store(dir.path());
+    let r = Rig { skills: Some(store.clone()), ..r };
+    let id = r.card("greet", &["a"], &[]);
+    r.run_all();
+    let new = store.write("---\nname: greetings\ndescription: How we word greetings.\n---\nSay Hello.\n", "human:a".into()).unwrap();
+    store.accept("greetings", &new.checksum, "human:a".into(), false).unwrap();
+    let question = r.get(id).question.unwrap().id;
+    r.board.answer(id, question, "human:a".into(), HumanResponse::FreeText("the first".into())).unwrap();
+    r.run_all();
+    assert!(system(&r, 2).contains("opened these skills earlier in this task: greetings"));
+    assert_eq!(r.get(id).question.unwrap().reason, "still");
 }

@@ -16,6 +16,7 @@ use wyrtloom_core::kanban::{
     check_guidance, is_legal_transition, BlockReason, BlockedBy, Checkpoint, KanbanBoard, KanbanError, Limits, NewTask,
     Part, PartResult, Plan, Question, StateChange, Task, TaskQuery, TaskState, Work,
 };
+use wyrtloom_core::record::{Ending, RunRecord};
 use wyrtloom_core::messages::{Message, MessageStore, Saved};
 use wyrtloom_core::storage::validate_db_path;
 use wyrtloom_core::types::{ActorId, TaskId, Timestamp};
@@ -101,6 +102,11 @@ impl SqliteKanbanBoard {
                 key  TEXT PRIMARY KEY,
                 card TEXT NOT NULL,
                 at   TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS runs (
+                n      INTEGER PRIMARY KEY AUTOINCREMENT,
+                card   TEXT NOT NULL,
+                record TEXT NOT NULL
             );",
         )?;
         // Columns added after the first release, for boards created before them.
@@ -426,6 +432,7 @@ impl KanbanBoard for SqliteKanbanBoard {
         result: String,
     ) -> Result<(), KanbanError> {
         self.in_transaction(|conn| {
+            end_run(conn, id, Ending::Finished)?;
             transition_inner(conn, id, TaskState::Done, actor, Some(note))?;
             conn.execute(
                 "UPDATE tasks SET result = ?1 WHERE id = ?2",
@@ -475,6 +482,9 @@ impl KanbanBoard for SqliteKanbanBoard {
 
             let guidance = match answer {
                 HumanResponse::Stop => {
+                    if open.changes.is_some() {
+                        end_run(conn, id, Ending::Rejected)?;
+                    }
                     let reason = BlockReason {
                         reason: "stopped by human".into(),
                         blocked_by: BlockedBy::Human(actor.clone()),
@@ -492,6 +502,7 @@ impl KanbanBoard for SqliteKanbanBoard {
                 }
                 HumanResponse::Chose(choice) if choice == "skip" => {
                     let note = SKIPPED.to_string();
+                    end_run(conn, id, Ending::Skipped)?;
                     transition_inner(conn, id, TaskState::Done, actor, Some(note.clone()))?;
                     conn.execute(
                         "UPDATE tasks SET result = ?1 WHERE id = ?2",
@@ -513,7 +524,7 @@ impl KanbanBoard for SqliteKanbanBoard {
             let locked = is_locked(conn, id)?;
             let note = match &guidance {
                 Some(text) => {
-                    checkpoint.add_guidance(text);
+                    checkpoint.guide(text);
                     format!("answered: {}", text.trim())
                 }
                 None => "answered: retry".into(),
@@ -562,11 +573,19 @@ impl KanbanBoard for SqliteKanbanBoard {
                 }
                 // No legal transition, so that nobody undoes a finished card by a plain move.
                 done @ TaskState::Done => {
+                    // That was not its end after all.
+                    exec(
+                        conn,
+                        "DELETE FROM runs WHERE n = (SELECT MAX(n) FROM runs WHERE card = ?1)",
+                        params![id.to_string()],
+                    )?;
                     exec(conn, "UPDATE tasks SET state = 'Todo' WHERE id = ?1", params![id.to_string()])?;
                     record(conn, id, done, &TaskState::Todo, actor.clone(), Some(note))?;
                 }
                 same => record(conn, id, same, same, actor.clone(), Some(note))?,
             }
+            // It is the same run, so this does not count as starting over.
+            exec(conn, "UPDATE tasks SET kept = NULL WHERE id = ?1", params![id.to_string()])?;
             request_run_inner(conn, id, actor, task.prompt, "run resumed")?;
             queue_checkpoint(conn, id, &checkpoint, locked)
         })
@@ -581,6 +600,8 @@ impl KanbanBoard for SqliteKanbanBoard {
         self.in_transaction(|conn| {
             let open = get_inner(conn, id)?.question.filter(|q| q.id == question);
             let open = open.ok_or(KanbanError::QuestionClosed)?;
+            let despite = open.changes.as_ref().is_some_and(|c| c.needs_confirmation());
+            end_run(conn, id, if despite { Ending::MergedDespite } else { Ending::Merged })?;
             let changes =
                 open.changes.ok_or(KanbanError::InvalidAnswer("there are no changes to merge"))?;
             let note = format!("changes merged ({})", changes.commit.get(..12).unwrap_or_default());
@@ -633,6 +654,17 @@ impl KanbanBoard for SqliteKanbanBoard {
             let state = get_inner(conn, id)?.state;
             record(conn, id, &state, &state, actor, Some(text))
         })
+    }
+
+    fn records(&self, limit: usize) -> Result<Vec<RunRecord>, KanbanError> {
+        let failed = |e: rusqlite::Error| KanbanError::Storage(format!("records (code {})", sqlite_code(&e)));
+        let conn = self.lock()?;
+        let mut rows = conn.prepare("SELECT record FROM runs ORDER BY n DESC LIMIT ?1").map_err(failed)?;
+        let rows = rows.query_map(params![limit.min(i64::MAX as usize) as i64], |r| r.get::<_, String>(0)).map_err(failed)?;
+        // One that cannot be read is of no use, but the others are.
+        rows.filter_map(|row| row.map(|text| serde_json::from_str(&text).ok()).transpose())
+            .collect::<Result<_, _>>()
+            .map_err(failed)
     }
 
     fn messages(&self) -> Option<&dyn MessageStore> {
@@ -1254,6 +1286,7 @@ fn request_run_inner(
             params![id.to_string()],
         )?;
     }
+    end_run(conn, id, Ending::Anew)?;
     // A repeated request keeps its place in the queue.
     exec(
         conn,
@@ -1288,6 +1321,26 @@ fn conversation(
     json.map(|s| serde_json::from_str(&s))
         .transpose()
         .map_err(|_| KanbanError::Storage("integrity error: malformed checkpoint".into()))
+}
+
+/// Note how the run ended that the card keeps a conversation of, if any. Call it before the
+/// card is changed.
+fn end_run(conn: &Connection, id: TaskId, ending: Ending) -> Result<(), KanbanError> {
+    // Damaged ones tell nothing, and must not keep a person from ending the card.
+    let Some(run) = conversation(conn, id, "kept").ok().flatten() else { return Ok(()) };
+    let card = get_inner(conn, id)?;
+    let record = RunRecord {
+        card: id,
+        project: card.work.map(|w| w.project),
+        ending: if ending == Ending::Anew && run.reply.is_none() && run.finished.is_none() { Ending::Broken } else { ending },
+        at: Timestamp::now(),
+        given: run.skills,
+        opened: run.opened,
+        offered: run.offered,
+        tally: run.tally,
+        check: card.question.and_then(|q| q.changes).and_then(|c| c.check).map(|c| c.verdict),
+    };
+    exec(conn, "INSERT INTO runs (card, record) VALUES (?1, ?2)", params![id.to_string(), to_json(&record)?]).map(|_| ())
 }
 
 /// Append to the task's history.
@@ -2022,6 +2075,46 @@ mod tests {
         b.answer(id, q, "x".into(), HumanResponse::Chose("retry".into())).unwrap();
         b.request_run(id, "x".into(), Some("new".into())).unwrap();
         assert!(b.checkpoint(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn each_end_of_a_run_is_noted_with_what_led_to_it() {
+        let b = board();
+        let endings = |b: &SqliteKanbanBoard| -> Vec<Ending> { b.records(10).unwrap().iter().map(|r| r.ending).collect() };
+        let you = || "human:a".to_string();
+        // Guided, then skipped.
+        let (id, question) = asked(&b, true);
+        b.answer(id, question, you(), HumanResponse::FreeText("so".into())).unwrap();
+        assert!(endings(&b).is_empty(), "it goes on, so it has not ended");
+        // Started over before it answered that: there is nothing to judge.
+        b.request_run(id, you(), None).unwrap();
+        assert_eq!((endings(&b), b.records(10).unwrap()[0].tally.guided), (vec![Ending::Broken], 1));
+        // A card that has not run yet has nothing to tell.
+        b.request_run(id, you(), None).unwrap();
+        assert_eq!(endings(&b).len(), 1);
+        // Started over although it had answered.
+        let (id, _) = asked(&b, true);
+        b.request_run(id, you(), None).unwrap();
+        assert_eq!(endings(&b), [Ending::Anew, Ending::Broken]);
+
+        let (id, question) = asked(&b, true);
+        b.answer(id, question, you(), HumanResponse::Chose("skip".into())).unwrap();
+        assert_eq!(endings(&b)[..2], [Ending::Skipped, Ending::Anew]);
+        // Going on after that takes the end back.
+        b.continue_run(id, you(), Some("do it".into())).unwrap();
+        assert_eq!(endings(&b), [Ending::Anew, Ending::Broken]);
+        start(&b, id);
+        b.keep(id, &Checkpoint::new("p")).unwrap();
+        b.complete(id, "agent:w".into(), "completed".into(), "ok".into()).unwrap();
+        assert_eq!(endings(&b)[..2], [Ending::Finished, Ending::Anew]);
+
+        // The model gave no answer, which says nothing about the work.
+        let id = running(&b, "t");
+        b.keep(id, &Checkpoint::new("p")).unwrap();
+        let reason = BlockReason { reason: "no credit".into(), blocked_by: BlockedBy::Human(you()) };
+        b.block(id, "agent:w".into(), reason).unwrap();
+        b.request_run(id, you(), None).unwrap();
+        assert_eq!(b.records(1).unwrap()[0].ending, Ending::Broken);
     }
 
     #[test]

@@ -1,14 +1,34 @@
 # Skills
 
-**Status: step 1 of 8 is built (2026-12-13), the rest is a plan.** You can take in or write skills, accept them, go back to an earlier version, and choose them on a card by hand.
+**Status: steps 1 and 2 of 8 are built (2026-12-13), the rest is a plan.** You can take in or write skills, accept them, go back to an earlier version, and choose them on a card by hand. Agents that work on files can also find one by themselves, and the board notes how cards went.
 
 What step 1 does differently, or leaves for later:
 
 - **Every version comes to a person.** There is no checker yet, so *Ask me* is the only way and not yet a setting.
 - A chosen skill that cannot be used, or is too long for the model, **blocks the card** and says why. Going on without would hide that your choice was ignored.
 - At most three skills for a card by hand. The limit is an eighth of what the model takes in, and at most 6,000 tokens.
-- Not there yet: searching within the texts, *pinned* and *archived*. They come with the steps that need them.
+- Not there yet: *pinned* and *archived*. They come with the steps that need them.
 - A card shows which needs a skill has, but not *works* or *cannot work yet*: a text search is too rough to promise that.
+
+Step 2, as built:
+
+- **A card has three choices:** named skills, none, or left open. Only when it is left open may the agent look. With named ones it can open their other files, and nothing else.
+- **The host searches first,** with the words of the task, and shows up to five hits at the start. This costs no model call. Left to themselves, agents often did not search at all.
+- At most three skills are opened for a card. One that goes on gets the same versions again.
+- If the store fails, the agent is told to go on without. A card never ends because of it.
+- **How often it works:** in one round of ten made-up cards with four skills, Solar Mini opened the right skill on 2 of the 6 that had one, and none on the other 4. It saw the right one and went ahead without. The picker of step 3 is meant to mend that.
+- **The record** is one entry for each run that ended, without any text of the card, also for runs without skills. It is written by the board in the same transaction as the end.
+
+| Ending | Counts as |
+|---|---|
+| Merged | Good, or *with help* if a person guided it |
+| Merged although a check or plugin advised against it, skipped, changes thrown away, started over | Bad |
+| Done without changes to merge, or started over without an answer to judge | Not judged |
+
+- A finished card that a person continues has its last entry taken back, since that was not the end.
+- A card that a person stops, without throwing changes away, has no entry until it ends in one of these ways.
+- A run that used up all its replies and was then started over counts as *not judged*, as the board cannot tell it from one that lost its connection.
+- Entries start with this version. Cards that ended before are not in it.
 
 A skill is a folder with a `SKILL.md` in the [Agent Skills format](https://agentskills.io/specification): a name, a description that says when to use it, instructions,
 and perhaps scripts and reference files. This plan lets Wyrtloom collect skills, give a card the ones that fit, let agents search them, and improve them from how cards went.
