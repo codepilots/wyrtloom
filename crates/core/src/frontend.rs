@@ -11,7 +11,7 @@ use crate::report::Recorder;
 use crate::settings::SettingsStore;
 use crate::types::TaskId;
 use crate::router::Router;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -44,7 +44,7 @@ impl CallHistory for ReadOnlyLog {
 }
 
 /// A provider and model, for people to choose from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderInfo {
     /// For [`KanbanBoard::choose_provider`]. `None` for the usual one.
     pub id: Option<String>,

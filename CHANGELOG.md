@@ -2,6 +2,15 @@
 
 ---
 
+## A chat in the terminal (2026-12-13)
+
+- **New program `wyrtloom-chat`,** in a repository of its own: opens the folder you are in as a project, and turns messages into cards.
+  `scripts/install.sh` installs it if it is checked out beside this repository.
+- It is a client of the dashboard API, whose types are now in the library `wyrtloom-client` for any client to use. For that, `Offer`, `Offered`, `Changes`,
+  `TakenOver` and `ProviderInfo` can be read back from JSON.
+
+---
+
 ## Pick a model first, with prices, and Claude (2026-12-13)
 
 - **Search a model across all providers,** with prices per million tokens. Design: `docs/choosing-models.md`.

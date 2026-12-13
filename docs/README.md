@@ -57,6 +57,7 @@ Per the one-repo-per-implementation rule, each plugin and the dashboard document
 |-----------|------|------|
 | Dashboard API (deploy, HTTP API, client authoring) | `wyrtloom-dashboard-api` | [deployment](https://github.com/codepilots/wyrtloom-dashboard-api/blob/main/docs/deployment.md) · [api-reference](https://github.com/codepilots/wyrtloom-dashboard-api/blob/main/docs/api-reference.md) · [client-authoring](https://github.com/codepilots/wyrtloom-dashboard-api/blob/main/docs/client-authoring.md) |
 | Dashboard web SPA (user guide) | `wyrtloom-dashboard-web` | [dashboard-user-guide](https://github.com/codepilots/wyrtloom-dashboard-web/blob/main/docs/dashboard-user-guide.md) |
+| Chat in the terminal | `wyrtloom-chat` | README and SECURITY in its folder; not on GitHub yet |
 | Config loader (`wyrtloom.toml`) | `wyrtloom-config` | [configuration](https://github.com/codepilots/wyrtloom-config/blob/main/docs/configuration.md) · [README](https://github.com/codepilots/wyrtloom-config) |
 | Persistence (document store) | `wyrtloom-store-sqlite` | [README](https://github.com/codepilots/wyrtloom-store-sqlite) · [SECURITY](https://github.com/codepilots/wyrtloom-store-sqlite/blob/main/SECURITY.md) |
 | User directory (argon2 + RBAC) | `wyrtloom-users` | [README](https://github.com/codepilots/wyrtloom-users) · [SECURITY](https://github.com/codepilots/wyrtloom-users/blob/main/SECURITY.md) |

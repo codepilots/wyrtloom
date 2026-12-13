@@ -3939,6 +3939,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "wyrtloom-client"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "uuid",
+ "wyrtloom-core",
+]
+
+[[package]]
 name = "wyrtloom-clientauth-tofu"
 version = "0.1.0"
 dependencies = [
@@ -4004,6 +4014,7 @@ dependencies = [
  "tower",
  "tower-http",
  "uuid",
+ "wyrtloom-client",
  "wyrtloom-clientauth-tofu",
  "wyrtloom-config",
  "wyrtloom-core",

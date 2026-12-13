@@ -105,7 +105,7 @@ pub enum Fit {
 }
 
 /// What a plugin says about a [`Source`]. All texts are for people.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offer {
     pub fit: Fit,
     /// What it found, or why it cannot.
@@ -123,7 +123,7 @@ impl Offer {
 }
 
 /// What became of [`Workspace::take_over`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TakenOver {
     pub done: Vec<String>,
     /// Files that a person changed meanwhile. They were left as they are.
@@ -173,7 +173,7 @@ pub struct FileWrite {
 }
 
 /// What a card's branch would change where it is to be merged.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Changes {
     /// The commit this describes. A merge names it.
     pub commit: String,

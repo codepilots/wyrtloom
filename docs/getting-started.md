@@ -101,6 +101,7 @@ These are checked out alongside `wyrtloom` (e.g. `../wyrtloom-config`):
 - **`wyrtloom-dashboard-web`** — the React + Vite + TypeScript single-page
   dashboard, one client of the API. See
   [dashboard-user-guide.md](https://github.com/codepilots/wyrtloom-dashboard-web/blob/main/docs/dashboard-user-guide.md).
+- **`wyrtloom-chat`** — the same board as a chat in the terminal, started in the folder you work in. Another client of the API.
 
 ## Building the core
 
@@ -194,4 +195,5 @@ dashboard is the `wyrtloom-dashboard-api` plugin plus the `wyrtloom-dashboard-we
 first user before you start it. How it fits together is in [runtime.md](runtime.md).
 
 - Operators: see [deployment.md](https://github.com/codepilots/wyrtloom-dashboard-api/blob/main/docs/deployment.md) to build, provision, and run it.
+- In a terminal: `~/.wyrtloom/bin/wyrtloom-chat`, installed if `wyrtloom-chat` is checked out beside this repository. See its README.
 - End users: see [dashboard-user-guide.md](https://github.com/codepilots/wyrtloom-dashboard-web/blob/main/docs/dashboard-user-guide.md).

@@ -7,7 +7,7 @@ use crate::workspace::{
     TakenOver, Workspace, WorkspaceError,
 };
 use crate::settings::Values;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -22,7 +22,7 @@ pub struct Keeper {
 }
 
 /// What one plugin offers for a source.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Offered {
     pub plugin: String,
     pub title: String,

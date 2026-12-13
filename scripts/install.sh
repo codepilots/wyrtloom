@@ -30,6 +30,10 @@ install -m 755 "$repo/target/release/wyrtloom" "$home/bin/wyrtloom-host"
 install -m 755 "$repo/../wyrtloom-dashboard-api/target/release/wyrtloom-dashboard-api" \
     "$home/bin/wyrtloom-admin"
 install -m 755 "$repo/scripts/wyrtloom" "$home/bin/wyrtloom"
+if [ -e "$repo/../wyrtloom-chat/Cargo.toml" ]; then
+    (cd "$repo/../wyrtloom-chat" && cargo build --release)
+    install -m 755 "$repo/../wyrtloom-chat/target/release/wyrtloom-chat" "$home/bin/wyrtloom-chat"
+fi
 
 if [ -e "$home/wyrtloom.toml" ]; then
     # A new version may need new entries; boot says what does not match.
