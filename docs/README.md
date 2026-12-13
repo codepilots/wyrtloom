@@ -30,6 +30,7 @@ each component documents itself in its own repo (linked below).
   from the dashboard: design and security review.
 - **[delegation.md](delegation.md)** — cards that create cards
 - **[git-and-locks.md](git-and-locks.md)** — a Git branch per card, and file locks: how agents change files
+- **[workspaces.md](workspaces.md)** — choosing a plugin for each project's files: Git, plain folders, or a repository's address. A design, not built
 - **[agent-loop.md](agent-loop.md)** — several tools in one run: how agents look around, change files and correct themselves
 - **[checks.md](checks.md)** — running and judging a project's tests, and recording the result, for Python so far, with the
   [research behind it](checks-research.md)
